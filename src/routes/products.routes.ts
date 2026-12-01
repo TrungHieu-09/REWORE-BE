@@ -12,6 +12,36 @@ import { getSellerAccessContext } from "../lib/seller-staff";
 const router = Router();
 const FREE_MONTHLY_PRODUCT_LIMIT = Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10);
 
+const CATEGORY_ALIASES: Record<string, string[]> = {
+  jackets: ["Jackets", "Áo khoác"],
+  "áo khoác": ["Jackets", "Áo khoác"],
+  shirts: ["Shirts", "Áo"],
+  áo: ["Shirts", "Áo"],
+  dresses: ["Dresses", "Váy"],
+  váy: ["Dresses", "Váy"],
+  denim: ["Denim", "Quần"],
+  quần: ["Denim", "Quần"],
+  hoodies: ["Hoodies"],
+  bags: ["Bags", "Túi"],
+  túi: ["Bags", "Túi"],
+  accessories: ["Accessories", "Giày", "Phụ kiện", "Vintage"],
+  "phụ kiện": ["Accessories", "Giày", "Phụ kiện"],
+  giày: ["Accessories", "Giày"],
+};
+
+const buildCategoryFilter = (rawCategory: string): Prisma.ProductWhereInput => {
+  const trimmed = rawCategory.trim();
+  const aliases = CATEGORY_ALIASES[trimmed.toLowerCase()];
+  if (aliases) {
+    return {
+      OR: aliases.map((label) => ({
+        category: { equals: label, mode: "insensitive" as const },
+      })),
+    };
+  }
+  return { category: { equals: trimmed, mode: "insensitive" } };
+};
+
 const startOfCurrentMonth = () => {
   const date = new Date();
   date.setDate(1);
@@ -138,7 +168,7 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
 
     const where: Prisma.ProductWhereInput = {
       ...(canViewSellerInventory ? {} : { status: { in: ["ACTIVE", "AUCTION"] } }),
-      ...(category && { category: category as string }),
+      ...(category ? buildCategoryFilter(String(category)) : {}),
       ...(condition && { condition: condition as Prisma.EnumProductConditionFilter }),
       ...(validAvailability && { availabilityStatus: validAvailability }),
       ...(requestedSellerId && { sellerId: requestedSellerId }),

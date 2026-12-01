@@ -5,6 +5,7 @@ import { prisma } from "../lib/prisma";
 import { formatProductSeller, formatPublicSeller, publicSellerSelect } from "../lib/public-seller";
 import { getAuctionEligibility } from "../lib/auction-eligibility";
 import { getSellerAccessContext } from "../lib/seller-staff";
+import { calculateOrderFees } from "../lib/order-fees";
 
 const router = Router();
 
@@ -70,6 +71,7 @@ const finalizeAuction = async (auctionId: string) =>
         auctionId,
         totalPrice: winningBid.amount,
         shippingFee: 0,
+        ...calculateOrderFees(winningBid.amount),
         paymentStatus: "UNPAID",
         status: "PENDING",
       },

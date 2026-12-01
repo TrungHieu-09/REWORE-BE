@@ -6,6 +6,7 @@ import { uploadToSupabase } from "../lib/supabase-storage";
 import { getPaymentProofUploadFile, PaymentProofUploadFiles, uploadPaymentProofImage } from "../middleware/upload.middleware";
 import { getSellerAccessContext } from "../lib/seller-staff";
 import { PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
+import { calculateOrderFees } from "../lib/order-fees";
 
 const router = Router();
 
@@ -31,8 +32,33 @@ const orderInclude = {
   auction: { select: { id: true, currentBid: true, endTime: true } },
 };
 
-const productIsBuyable = (product: { status: string; availabilityStatus: string }) =>
-  product.status === "ACTIVE" && product.availabilityStatus === "available";
+const releaseExpiredHoldForProduct = async (productId: string) => {
+  const now = new Date();
+  const expired = await prisma.productHold.findMany({
+    where: { productId, status: "ACTIVE", expiresAt: { lte: now } },
+    select: { id: true },
+  });
+  if (expired.length === 0) return;
+
+  await prisma.$transaction([
+    prisma.productHold.updateMany({
+      where: { id: { in: expired.map((h) => h.id) } },
+      data: { status: "EXPIRED" },
+    }),
+    prisma.product.updateMany({
+      where: { id: productId, status: "ACTIVE", availabilityStatus: "held" },
+      data: { availabilityStatus: "available" },
+    }),
+  ]);
+};
+
+const productIsBuyable = (
+  product: { status: string; availabilityStatus: string },
+  heldByCurrentUser = false
+) =>
+  product.status === "ACTIVE" &&
+  (product.availabilityStatus === "available" ||
+    (product.availabilityStatus === "held" && heldByCurrentUser));
 
 const buildShippingSnapshot = (payload: z.infer<typeof createOrderSchema>) =>
   [
@@ -157,6 +183,8 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
       return;
     }
 
+    await releaseExpiredHoldForProduct(parsed.data.productId);
+
     const product = await prisma.product.findUnique({
       where: { id: parsed.data.productId },
       select: {
@@ -178,7 +206,20 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
       return;
     }
 
-    if (!productIsBuyable(product)) {
+    const activeUserHold =
+      product.availabilityStatus === "held"
+        ? await prisma.productHold.findFirst({
+            where: {
+              productId: product.id,
+              userId: req.user!.userId,
+              status: "ACTIVE",
+              expiresAt: { gt: new Date() },
+            },
+            select: { id: true },
+          })
+        : null;
+
+    if (!productIsBuyable(product, Boolean(activeUserHold))) {
       res.status(409).json({
         success: false,
         message: "Sản phẩm đã hết hàng hoặc không còn khả dụng",
@@ -188,12 +229,27 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
       return;
     }
 
+    const fees = calculateOrderFees(product.price);
     const order = await prisma.$transaction(async (tx) => {
+      if (activeUserHold) {
+        const convertedHold = await tx.productHold.updateMany({
+          where: {
+            id: activeUserHold.id,
+            productId: product.id,
+            userId: req.user!.userId,
+            status: "ACTIVE",
+            expiresAt: { gt: new Date() },
+          },
+          data: { status: "CONVERTED" },
+        });
+        if (convertedHold.count !== 1) return null;
+      }
+
       const lockedProduct = await tx.product.updateMany({
         where: {
           id: product.id,
           status: "ACTIVE",
-          availabilityStatus: "available",
+          availabilityStatus: activeUserHold ? "held" : "available",
         },
         data: {
           status: "SOLD",
@@ -210,6 +266,7 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
           productId: product.id,
           totalPrice: product.price,
           shippingFee: 0,
+          ...fees,
           paymentStatus: "UNPAID",
           status: "PENDING",
           shippingAddress: buildShippingSnapshot(parsed.data),

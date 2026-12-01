@@ -648,7 +648,7 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
       return;
     }
 
-    const [pendingRequest, monthlyUsedCount] = await Promise.all([
+    const [pendingRequest, monthlyUsedCount, history] = await Promise.all([
       prisma.sellerSubscriptionRequest.findFirst({
         where: {
           sellerProfileId: sellerAccess.sellerProfile.id,
@@ -663,6 +663,12 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
           createdAt: { gte: startOfCurrentMonth() },
         },
       }),
+      prisma.sellerSubscriptionRequest.findMany({
+        where: { sellerProfileId: sellerAccess.sellerProfile.id },
+        include: subscriptionRequestInclude,
+        orderBy: { createdAt: "desc" },
+        take: 10,
+      }),
     ]);
 
     const monthlyFreeProductLimit = Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10);
@@ -675,11 +681,13 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
 
     res.json({
       success: true,
+      history,
       data: {
         plan: sellerAccess.sellerProfile.subscriptionPlan,
         effectivePlan: isEffectivePremium ? "PREMIUM" : "FREE",
         isEffectivePremium,
         isExpired,
+        expiresAt: sellerAccess.sellerProfile.subscriptionExpiresAt,
         subscriptionExpiresAt: sellerAccess.sellerProfile.subscriptionExpiresAt,
         monthlyFreeProductLimit,
         monthlyUsedCount,

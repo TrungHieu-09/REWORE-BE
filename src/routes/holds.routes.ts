@@ -88,17 +88,33 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
     const expiresAt = new Date(Date.now() + HOLD_DURATION_MINUTES * 60 * 1000);
 
     const hold = await prisma.$transaction(async (tx) => {
-      const saved = await tx.productHold.upsert({
-        where: { productId },
-        create: { productId, userId, status: "ACTIVE", expiresAt },
-        update: { userId, status: "ACTIVE", expiresAt },
-      });
-      await tx.product.update({
-        where: { id: productId },
+      const locked = await tx.product.updateMany({
+        where: { id: productId, status: "ACTIVE", availabilityStatus: "available" },
         data: { availabilityStatus: "held" },
       });
+      if (locked.count !== 1) return null;
+
+      const existingHold = await tx.productHold.findFirst({
+        where: { productId },
+        orderBy: { updatedAt: "desc" },
+        select: { id: true },
+      });
+
+      const saved = existingHold
+        ? await tx.productHold.update({
+            where: { id: existingHold.id },
+            data: { userId, status: "ACTIVE", expiresAt },
+          })
+        : await tx.productHold.create({
+            data: { productId, userId, status: "ACTIVE", expiresAt },
+          });
       return saved;
     });
+
+    if (!hold) {
+      res.status(409).json({ success: false, message: "Sản phẩm hiện không sẵn sàng để giữ" });
+      return;
+    }
 
     res.status(201).json({
       success: true,

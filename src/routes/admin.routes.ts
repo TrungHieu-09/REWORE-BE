@@ -179,7 +179,7 @@ const sellerProfileInclude = {
 const orderInclude = {
   buyer: { select: { id: true, email: true, name: true, phone: true } },
   seller: { select: { id: true, email: true, name: true, phone: true } },
-  product: { select: { id: true, title: true, price: true, status: true } },
+  product: { select: { id: true, title: true, category: true, price: true, status: true } },
   auction: { select: { id: true, currentBid: true, status: true } },
 };
 
@@ -1439,6 +1439,7 @@ router.post("/orders/:id/payout", async (req: Request, res: Response, next: Next
       prisma.order.update({
         where: { id: orderId },
         data: { platformFeeRate: feeRate, platformFeeAmount: fee, sellerPayoutAmount: net, payoutPaidAt: now },
+        include: orderInclude,
       }),
       prisma.payout.upsert({
         where: { orderId },
@@ -1485,7 +1486,12 @@ router.get("/settings", async (_req: Request, res: Response, next: NextFunction)
           accountNumber: PLATFORM_BANK_ACCOUNT.accountNumber,
           accountName: PLATFORM_BANK_ACCOUNT.accountName,
           memoPrefix: "RW",
-          sepayConfigured: Boolean(process.env.SEPAY_API_TOKEN || process.env.CASSO_API_KEY),
+          sepayConfigured: Boolean(
+            process.env.SEPAY_API_TOKEN ||
+              process.env.CASSO_API_KEY ||
+              process.env.SEPAY_API_KEY ||
+              process.env.BANK_WEBHOOK_SECRET
+          ),
         },
         reputation: {
           config: {
@@ -1506,7 +1512,12 @@ router.get("/settings", async (_req: Request, res: Response, next: NextFunction)
         },
         integrations: {
           supabaseStorage: Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)),
-          sepayWebhook: Boolean(process.env.SEPAY_API_TOKEN || process.env.CASSO_API_KEY),
+          sepayWebhook: Boolean(
+            process.env.SEPAY_API_TOKEN ||
+              process.env.CASSO_API_KEY ||
+              process.env.SEPAY_API_KEY ||
+              process.env.BANK_WEBHOOK_SECRET
+          ),
           emailService: Boolean(process.env.SMTP_HOST || process.env.EMAIL_USER || process.env.RESEND_API_KEY),
         },
         recentLogs,
