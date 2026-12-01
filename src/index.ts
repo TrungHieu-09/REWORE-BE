@@ -16,6 +16,9 @@ import cartRoutes from "./routes/cart.routes";
 import reportsRoutes from "./routes/reports.routes";
 import adminRoutes from "./routes/admin.routes";
 import sellerRoutes from "./routes/seller.routes";
+import storiesRoutes from "./routes/stories.routes";
+import holdsRoutes from "./routes/holds.routes";
+import conversationsRoutes from "./routes/conversations.routes";
 import { startPendingRegistrationCleanupJob } from "./lib/pending-registration-cleanup";
 import { startAuctionCloserJob } from "./lib/auction-closer";
 
@@ -91,6 +94,9 @@ app.use("/api/wishlist", wishlistRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/reports", reportsRoutes);
 app.use("/api/seller", sellerRoutes);
+app.use("/api/stories", storiesRoutes);
+app.use("/api/holds", holdsRoutes);
+app.use("/api/conversations", conversationsRoutes);
 app.use("/admin", adminRoutes);
 app.use("/api/admin", adminRoutes);
 

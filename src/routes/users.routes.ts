@@ -2,6 +2,9 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
+import { isPremiumSellerSubscriptionActive } from "../lib/auction-eligibility";
+import { uploadToSupabase } from "../lib/supabase-storage";
+import { AvatarMediaUploadFiles, getAvatarUploadFile, uploadAvatarImage } from "../middleware/upload.middleware";
 
 const router = Router();
 
@@ -17,6 +20,37 @@ const userSelect = {
   id: true, email: true, name: true, avatar: true, bio: true,
   phone: true, address: true, role: true, reputation: true,
   totalSales: true, totalBids: true, isVerified: true, createdAt: true,
+  sellerProfile: {
+    select: {
+      shopName: true,
+      status: true,
+      subscriptionPlan: true,
+      subscriptionExpiresAt: true,
+    },
+  },
+};
+
+const formatPublicUser = <
+  T extends {
+    name: string;
+    sellerProfile?: {
+      shopName: string;
+      status: string;
+      subscriptionPlan: string;
+      subscriptionExpiresAt: Date | null;
+    } | null;
+  }
+>(
+  user: T
+) => {
+  const sp = user.sellerProfile;
+  const isApproved = sp?.status === "APPROVED";
+  const isPremium = Boolean(isApproved && sp && isPremiumSellerSubscriptionActive(sp));
+  return {
+    ...user,
+    shopName: isApproved ? sp!.shopName : null,
+    isPremium,
+  };
 };
 
 /**
@@ -78,12 +112,112 @@ router.get("/", authenticate, async (req: Request, res: Response, next: NextFunc
  *       404:
  *         description: User không tìm thấy
  */
+router.post("/me/avatar", authenticate, uploadAvatarImage, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const file = getAvatarUploadFile(req.files as AvatarMediaUploadFiles | undefined);
+    if (!file) {
+      res.status(400).json({ success: false, message: "Vui lòng chọn ảnh avatar" });
+      return;
+    }
+    const uploaded = await uploadToSupabase(file, "product-images", `avatars/${req.user!.userId}`);
+    const user = await prisma.user.update({
+      where: { id: req.user!.userId },
+      data: { avatar: uploaded.publicUrl },
+      select: userSelect,
+    });
+    res.json({ success: true, message: "Đã cập nhật ảnh đại diện", data: formatPublicUser(user) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete("/me/avatar", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = await prisma.user.update({
+      where: { id: req.user!.userId },
+      data: { avatar: null },
+      select: userSelect,
+    });
+    res.json({ success: true, message: "Đã gỡ ảnh đại diện", data: formatPublicUser(user) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get("/shops/public", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || 8))));
+    const sellers = await prisma.sellerProfile.findMany({
+      where: {
+        status: "APPROVED",
+        user: { isBanned: false },
+      },
+      select: {
+        id: true,
+        shopName: true,
+        subscriptionPlan: true,
+        subscriptionExpiresAt: true,
+        user: {
+          select: {
+            id: true,
+            name: true,
+            avatar: true,
+            bio: true,
+            reputation: true,
+            totalSales: true,
+            isVerified: true,
+            products: {
+              where: { status: { in: ["ACTIVE", "AUCTION"] } },
+              select: { status: true, availabilityStatus: true },
+            },
+          },
+        },
+      },
+      orderBy: [{ subscriptionPlan: "desc" }, { user: { totalSales: "desc" } }],
+      take: limit,
+    });
+
+    const data = sellers.map((s) => {
+      const activeListingsCount = s.user.products.filter(
+        (p) => p.status === "ACTIVE" && p.availabilityStatus === "available"
+      ).length;
+      const upcomingDropsCount = s.user.products.filter(
+        (p) => p.status === "ACTIVE" && p.availabilityStatus === "upcoming_drop"
+      ).length;
+      const liveAuctionsCount = s.user.products.filter((p) => p.status === "AUCTION").length;
+
+      return {
+        id: s.user.id,
+        shopName: s.shopName,
+        name: s.user.name,
+        avatar: s.user.avatar,
+        bio: s.user.bio,
+        reputation: s.user.reputation,
+        totalSales: s.user.totalSales,
+        isVerified: s.user.isVerified,
+        isPremium: isPremiumSellerSubscriptionActive({
+          subscriptionPlan: s.subscriptionPlan,
+          subscriptionExpiresAt: s.subscriptionExpiresAt,
+        }),
+        activeListingsCount,
+        upcomingDropsCount,
+        liveAuctionsCount,
+        totalPublicItems: s.user.products.length,
+      };
+    });
+
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = String(req.params.id);
     const user = await prisma.user.findUnique({ where: { id: userId }, select: userSelect });
     if (!user) { res.status(404).json({ success: false, message: "User không tìm thấy" }); return; }
-    res.json({ success: true, data: user });
+    res.json({ success: true, data: formatPublicUser(user) });
   } catch (err) { next(err); }
 });
 

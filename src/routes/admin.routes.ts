@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
+import bcrypt from "bcryptjs";
 import { z } from "zod";
 import {
   OrderStatus,
@@ -16,6 +17,7 @@ import { authenticate, requireRole } from "../middleware/auth.middleware";
 import { createAdminActionLog } from "../lib/admin-action-log";
 import { sendSellerReviewResultEmail } from "../lib/email";
 import { prisma } from "../lib/prisma";
+import { activateSubscriptionRequest, PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
 import { createSupabaseSignedUrl } from "../lib/supabase-storage";
 
 const router = Router();
@@ -128,12 +130,6 @@ const mapSubscriptionRequestStatus = (value?: unknown): SellerSubscriptionReques
   return Object.values(SellerSubscriptionRequestStatus).includes(normalized as SellerSubscriptionRequestStatus)
     ? (normalized as SellerSubscriptionRequestStatus)
     : undefined;
-};
-
-const addMonths = (value: Date, months: number) => {
-  const date = new Date(value);
-  date.setMonth(date.getMonth() + months);
-  return date;
 };
 
 const withSignedSellerIdentityUrls = async <T extends {
@@ -522,30 +518,22 @@ router.post("/subscription-requests/:id/approve", async (req: Request, res: Resp
       return;
     }
 
-    const now = new Date();
-    const baseDate = existing.sellerProfile.subscriptionExpiresAt && existing.sellerProfile.subscriptionExpiresAt > now
-      ? existing.sellerProfile.subscriptionExpiresAt
-      : now;
-    const subscriptionExpiresAt = parsed.data.expiresAt
+    const customExpiresAt = parsed.data.expiresAt
       ? new Date(parsed.data.expiresAt)
-      : addMonths(baseDate, existing.durationMonths);
+      : undefined;
 
-    const request = await prisma.$transaction(async (tx) => {
-      await tx.sellerProfile.update({
-        where: { id: existing.sellerProfileId },
-        data: {
-          subscriptionPlan: "PREMIUM",
-          subscriptionExpiresAt,
-        },
+    const { updated: request, subscriptionExpiresAt } = await prisma.$transaction(async (tx) => {
+      const { subscriptionExpiresAt: nextExpiresAt } = await activateSubscriptionRequest(tx, {
+        requestId,
+        sellerProfileId: existing.sellerProfileId,
+        currentExpiresAt: existing.sellerProfile.subscriptionExpiresAt,
+        durationMonths: existing.durationMonths,
+        reviewedBy: req.user!.userId,
+        customExpiresAt,
       });
 
-      const updated = await tx.sellerSubscriptionRequest.update({
+      const updated = await tx.sellerSubscriptionRequest.findUniqueOrThrow({
         where: { id: requestId },
-        data: {
-          status: "APPROVED",
-          reviewedBy: req.user!.userId,
-          reviewedAt: now,
-        },
         include: subscriptionRequestInclude,
       });
 
@@ -557,7 +545,7 @@ router.post("/subscription-requests/:id/approve", async (req: Request, res: Resp
         note: parsed.data.note || `Approved ${existing.plan} for ${existing.durationMonths} month(s)`,
       });
 
-      return updated;
+      return { updated, subscriptionExpiresAt: nextExpiresAt };
     });
 
     res.json({
@@ -1170,6 +1158,20 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
       prisma.report.count({ where: { status: "OPEN" } }),
     ]);
 
+    const paidOrders = await prisma.order.findMany({
+      where: { paymentStatus: "PAID" },
+      select: { totalPrice: true, platformFeeAmount: true, sellerPayoutAmount: true, payoutPaidAt: true },
+    });
+    const feeRate = Number(process.env.PLATFORM_FEE_PERCENT || 5);
+    let platformFeesTotal = 0;
+    let pendingPayoutTotal = 0;
+    for (const o of paidOrders) {
+      const fee = o.platformFeeAmount ?? Math.round((o.totalPrice * feeRate) / 100);
+      const net = o.sellerPayoutAmount ?? o.totalPrice - fee;
+      platformFeesTotal += fee;
+      if (!o.payoutPaidAt) pendingPayoutTotal += net;
+    }
+
     res.json({
       success: true,
       data: {
@@ -1180,6 +1182,8 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
         gmv_total: gmv._sum.totalPrice || 0,
         pending_sellers_count: pendingSellersCount,
         open_reports_count: openReportsCount,
+        platform_fees_total: platformFeesTotal,
+        pending_payout_total: pendingPayoutTotal,
       },
     });
   } catch (err) {
@@ -1263,6 +1267,251 @@ router.get("/stats/top-sellers", async (req: Request, res: Response, next: NextF
     }));
 
     res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── Extra Admin Management Routes (Users, Role, Reputation, Payout, Settings) ──
+
+const createUserSchema = z.object({
+  email: z.string().email(),
+  name: z.string().min(2),
+  password: z.string().min(6),
+  phone: z.string().optional(),
+  address: z.string().optional(),
+  role: z.enum(["BUYER", "SELLER"]).default("BUYER"),
+  shopName: z.string().optional(),
+});
+
+router.post("/users", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = createUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: "Dữ liệu tạo tài khoản không hợp lệ", errors: parsed.error.flatten().fieldErrors });
+      return;
+    }
+    const { email, name, password, phone, address, role, shopName } = parsed.data;
+    const normalizedEmail = email.toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    if (existing) {
+      res.status(409).json({ success: false, message: "Email đã tồn tại" });
+      return;
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    const created = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          email: normalizedEmail,
+          name,
+          password: passwordHash,
+          phone: phone || null,
+          address: address || null,
+          role,
+          isVerified: true,
+          reputation: 80,
+        },
+        select: { id: true, email: true, name: true, avatar: true, role: true, reputation: true, isVerified: true, createdAt: true },
+      });
+      if (role === "SELLER") {
+        await tx.sellerProfile.create({
+          data: {
+            userId: user.id,
+            shopName: shopName || name,
+            idCardFrontUrl: "admin-verified",
+            idCardBackUrl: "admin-verified",
+            bankAccountName: name,
+            bankAccountNumber: "0000000000",
+            bankName: "Techcombank",
+            pickupAddress: address || "Admin created",
+            status: "APPROVED",
+            reviewedBy: req.user!.userId,
+            reviewedAt: new Date(),
+          },
+        });
+      }
+      return user;
+    });
+
+    res.status(201).json({ success: true, message: "Đã tạo người dùng mới", data: created });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch("/users/:id/role", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = String(req.params.id);
+    const role = req.body?.role === "SELLER" ? "SELLER" : req.body?.role === "BUYER" ? "BUYER" : null;
+    if (!role) {
+      res.status(400).json({ success: false, message: "Role không hợp lệ" });
+      return;
+    }
+    const user = await prisma.user.findUnique({ where: { id: userId }, include: { sellerProfile: true } });
+    if (!user) {
+      res.status(404).json({ success: false, message: "Không tìm thấy người dùng" });
+      return;
+    }
+    const updated = await prisma.$transaction(async (tx) => {
+      const u = await tx.user.update({ where: { id: userId }, data: { role } });
+      if (role === "SELLER") {
+        if (user.sellerProfile) {
+          await tx.sellerProfile.update({
+            where: { id: user.sellerProfile.id },
+            data: { status: "APPROVED", reviewedBy: req.user!.userId, reviewedAt: new Date() },
+          });
+        } else {
+          await tx.sellerProfile.create({
+            data: {
+              userId,
+              shopName: String(req.body?.shopName || user.name),
+              idCardFrontUrl: "admin-approved",
+              idCardBackUrl: "admin-approved",
+              bankAccountName: user.name,
+              bankAccountNumber: "0000000000",
+              bankName: "Techcombank",
+              pickupAddress: user.address || "Chưa cập nhật",
+              status: "APPROVED",
+              reviewedBy: req.user!.userId,
+              reviewedAt: new Date(),
+            },
+          });
+        }
+      }
+      return u;
+    });
+    res.json({ success: true, message: `Đã cập nhật vai trò sang ${role}`, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/users/:id/reputation", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = String(req.params.id);
+    const delta = Number(req.body?.delta || 0);
+    const reason = String(req.body?.reason || "ADMIN_ADJUSTMENT").trim();
+    if (!Number.isFinite(delta) || delta === 0) {
+      res.status(400).json({ success: false, message: "Delta uy tín phải khác 0" });
+      return;
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, reputation: true } });
+    if (!user) {
+      res.status(404).json({ success: false, message: "Không tìm thấy người dùng" });
+      return;
+    }
+
+    const nextRep = Math.max(0, Math.min(100, user.reputation + delta));
+    const [updated] = await prisma.$transaction([
+      prisma.user.update({ where: { id: userId }, data: { reputation: nextRep } }),
+      prisma.reputationEvent.create({
+        data: { userId, delta: Math.round(delta), reason: `ADMIN:${reason.slice(0, 60)}`, note: reason },
+      }),
+    ]);
+
+    res.json({ success: true, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/orders/:id/payout", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const orderId = String(req.params.id);
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      include: { seller: { include: { sellerProfile: true } } },
+    });
+    if (!order) {
+      res.status(404).json({ success: false, message: "Không tìm thấy đơn hàng" });
+      return;
+    }
+
+    const feeRate = Number(process.env.PLATFORM_FEE_PERCENT || 5);
+    const fee = Math.round(order.platformFeeAmount ?? (order.totalPrice * feeRate) / 100);
+    const net = Math.round(order.sellerPayoutAmount ?? order.totalPrice - fee);
+    const now = new Date();
+    const sp = order.seller.sellerProfile;
+
+    const [updated] = await prisma.$transaction([
+      prisma.order.update({
+        where: { id: orderId },
+        data: { platformFeeRate: feeRate, platformFeeAmount: fee, sellerPayoutAmount: net, payoutPaidAt: now },
+      }),
+      prisma.payout.upsert({
+        where: { orderId },
+        create: {
+          orderId,
+          sellerId: order.sellerId,
+          grossAmount: Math.round(order.totalPrice),
+          platformFee: fee,
+          netAmount: net,
+          status: "PAID",
+          bankName: sp?.bankName || "N/A",
+          bankAccountNumber: sp?.bankAccountNumber || "N/A",
+          bankAccountHolder: sp?.bankAccountName || order.seller.name,
+          bankBin: sp?.bankBin || null,
+          paidAt: now,
+          paidBy: req.user!.userId,
+        },
+        update: { status: "PAID", paidAt: now, paidBy: req.user!.userId },
+      }),
+    ]);
+
+    res.json({ success: true, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get("/settings", async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const recentLogs = await prisma.adminActionLog.findMany({
+      include: { admin: { select: { id: true, name: true, email: true } } },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+    });
+
+    res.json({
+      success: true,
+      data: {
+        platformFeePercent: Number(process.env.PLATFORM_FEE_PERCENT || 5),
+        bank: {
+          configured: Boolean(PLATFORM_BANK_ACCOUNT.accountNumber),
+          bankName: PLATFORM_BANK_ACCOUNT.bankName,
+          bankCode: PLATFORM_BANK_ACCOUNT.bankCode,
+          accountNumber: PLATFORM_BANK_ACCOUNT.accountNumber,
+          accountName: PLATFORM_BANK_ACCOUNT.accountName,
+          memoPrefix: "RW",
+          sepayConfigured: Boolean(process.env.SEPAY_API_TOKEN || process.env.CASSO_API_KEY),
+        },
+        reputation: {
+          config: {
+            initial: 80,
+            max: 100,
+            minToSell: 60,
+            minToBuy: 50,
+            newSellerListingLimit: Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10),
+            unpaidOrderHours: 24,
+            shipDeadlineDays: 3,
+          },
+          rules: { COMPLETED_ORDER: 5, PAID_ON_TIME: 2, CANCELLED_UNPAID: -10, LATE_SHIPMENT: -5 },
+        },
+        holds: {
+          durationMinutes: Number(process.env.HOLD_DURATION_MINUTES || 15),
+          maxActive: Number(process.env.HOLD_MAX_ACTIVE || 3),
+          minReputation: Number(process.env.HOLD_MIN_REPUTATION || 70),
+        },
+        integrations: {
+          supabaseStorage: Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)),
+          sepayWebhook: Boolean(process.env.SEPAY_API_TOKEN || process.env.CASSO_API_KEY),
+          emailService: Boolean(process.env.SMTP_HOST || process.env.EMAIL_USER || process.env.RESEND_API_KEY),
+        },
+        recentLogs,
+      },
+    });
   } catch (err) {
     next(err);
   }

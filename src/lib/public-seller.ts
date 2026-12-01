@@ -1,3 +1,5 @@
+import { isPremiumSellerSubscriptionActive } from "./auction-eligibility";
+
 export const publicSellerSelect = {
   id: true,
   name: true,
@@ -8,6 +10,8 @@ export const publicSellerSelect = {
     select: {
       shopName: true,
       status: true,
+      subscriptionPlan: true,
+      subscriptionExpiresAt: true,
     },
   },
 } as const;
@@ -17,6 +21,8 @@ type SellerWithProfile = {
   sellerProfile?: {
     shopName: string;
     status: string;
+    subscriptionPlan?: string;
+    subscriptionExpiresAt?: Date | null;
   } | null;
   [key: string]: unknown;
 };
@@ -25,13 +31,23 @@ export const formatPublicSeller = <T extends SellerWithProfile | null | undefine
   if (!seller) return seller;
 
   const { sellerProfile, ...sellerData } = seller;
-  const shopName = sellerProfile?.status === "APPROVED" ? sellerProfile.shopName : null;
+  const isApproved = sellerProfile?.status === "APPROVED";
+  const shopName = isApproved ? sellerProfile.shopName : null;
+  const isPremium = Boolean(
+    isApproved &&
+      sellerProfile?.subscriptionPlan &&
+      isPremiumSellerSubscriptionActive({
+        subscriptionPlan: sellerProfile.subscriptionPlan,
+        subscriptionExpiresAt: sellerProfile.subscriptionExpiresAt ?? null,
+      })
+  );
 
   return {
     ...sellerData,
     accountName: sellerData.name,
     shopName,
     name: shopName || sellerData.name,
+    isPremium,
   };
 };
 
