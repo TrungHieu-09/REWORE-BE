@@ -830,6 +830,82 @@ router.post("/subscription-requests", async (req: Request, res: Response, next: 
 });
 
 router.post(
+  "/subscription-requests/:id/report-payment",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const seller = await getSellingUser(req.user!.userId);
+      if (!canSell(seller)) {
+        res.status(403).json(sellerBlockedResponse(seller?.sellerProfile?.status));
+        return;
+      }
+
+      const parsed = confirmSubscriptionPaymentSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          message: "Validation error",
+          errors: parsed.error.flatten().fieldErrors,
+        });
+        return;
+      }
+
+      const requestId = String(req.params.id);
+      const sellerProfile = seller!.sellerProfile!;
+      const existing = await prisma.sellerSubscriptionRequest.findFirst({
+        where: {
+          id: requestId,
+          sellerProfileId: sellerProfile.id,
+        },
+        include: subscriptionRequestInclude,
+      });
+
+      if (!existing) {
+        res.status(404).json({ success: false, message: "Không tìm thấy yêu cầu nâng cấp gói Premium" });
+        return;
+      }
+
+      if (existing.status === "APPROVED") {
+        res.json({
+          success: true,
+          alreadyActivated: true,
+          message: "Gói Premium này đã được Admin duyệt trước đó.",
+          data: existing,
+        });
+        return;
+      }
+
+      if (existing.status !== "PENDING") {
+        res.status(409).json({
+          success: false,
+          message: "Yêu cầu này không còn ở trạng thái chờ duyệt.",
+        });
+        return;
+      }
+
+      const noteText =
+        parsed.data.note?.trim() || "Seller đã báo cáo chuyển khoản, chờ Admin duyệt thủ công.";
+
+      const updated = await prisma.sellerSubscriptionRequest.update({
+        where: { id: existing.id },
+        data: {
+          note: noteText,
+        },
+        include: subscriptionRequestInclude,
+      });
+
+      res.json({
+        success: true,
+        reported: true,
+        message: "Đã gửi báo cáo chuyển khoản cho Admin. Vui lòng chờ Admin duyệt để kích hoạt gói Premium.",
+        data: updated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+router.post(
   "/subscription-requests/:id/confirm-payment",
   async (req: Request, res: Response, next: NextFunction) => {
     try {
