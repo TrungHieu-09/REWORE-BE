@@ -792,6 +792,84 @@ router.get("/products", async (req: Request, res: Response, next: NextFunction) 
   }
 });
 
+router.patch("/products/:id/approve", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const productId = String(req.params.id);
+    const existing = await prisma.product.findUnique({ where: { id: productId } });
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Product not found" });
+      return;
+    }
+
+    const product = await prisma.$transaction(async (tx) => {
+      const approved = await tx.product.update({
+        where: { id: productId },
+        data: {
+          status: "ACTIVE",
+          reviewNote: null,
+          reviewedAt: new Date(),
+        },
+      });
+
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "PRODUCT_APPROVE",
+        targetType: "PRODUCT",
+        targetId: productId,
+        note: "Approved product listing",
+      });
+
+      return approved;
+    });
+
+    res.json({ success: true, message: "Product approved", data: product });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch("/products/:id/reject", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = reasonSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors });
+      return;
+    }
+
+    const productId = String(req.params.id);
+    const existing = await prisma.product.findUnique({ where: { id: productId } });
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Product not found" });
+      return;
+    }
+
+    const product = await prisma.$transaction(async (tx) => {
+      const rejected = await tx.product.update({
+        where: { id: productId },
+        data: {
+          status: "REJECTED",
+          reviewNote: parsed.data.reason,
+          reviewedAt: new Date(),
+        },
+      });
+
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "PRODUCT_REJECT",
+        targetType: "PRODUCT",
+        targetId: productId,
+        note: parsed.data.reason,
+      });
+
+      return rejected;
+    });
+
+    res.json({ success: true, message: "Product rejected", data: product });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.patch("/products/:id/hide", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = reasonSchema.safeParse(req.body);
