@@ -30,9 +30,11 @@ const sellerIdentityUpload = createImageUpload(3).fields([
   { name: "selfieImage", maxCount: 1 },
 ]);
 
-const productImagesUpload = createImageUpload(8).fields([
-  { name: "images", maxCount: 8 },
-  { name: "productImages", maxCount: 8 },
+const MAX_PRODUCT_IMAGES = 10;
+
+const productImagesUpload = createImageUpload(MAX_PRODUCT_IMAGES).fields([
+  { name: "images", maxCount: MAX_PRODUCT_IMAGES },
+  { name: "productImages", maxCount: MAX_PRODUCT_IMAGES },
 ]);
 
 const paymentProofUpload = createImageUpload(1).fields([

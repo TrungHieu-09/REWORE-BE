@@ -2,34 +2,223 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
+import { getActiveSellerStaffAccess, getSellerAccessContext } from "../lib/seller-staff";
 
 const router = Router();
 router.use(authenticate);
 
-const startSchema = z.object({
-  sellerId: z.string().min(1),
-  productId: z.string().optional(),
-});
+const startSchema = z
+  .object({
+    sellerId: z.string().min(1).optional(),
+    buyerId: z.string().min(1).optional(),
+    productId: z.string().min(1).optional(),
+  })
+  .refine((data) => Boolean(data.sellerId || data.buyerId || data.productId), {
+    message: "Thiếu thông tin người nhận hội thoại",
+  });
 
 const messageSchema = z.object({
   body: z.string().trim().min(1).max(2000),
 });
 
+const conversationInclude = {
+  buyer: { select: { id: true, name: true, avatar: true } },
+  seller: {
+    select: {
+      id: true,
+      name: true,
+      avatar: true,
+      sellerProfile: { select: { shopName: true } },
+    },
+  },
+  product: {
+    select: {
+      id: true,
+      title: true,
+      images: true,
+      price: true,
+      status: true,
+      availabilityStatus: true,
+    },
+  },
+} as const;
+
+type ActorContext = {
+  userId: string;
+  shopSellerId: string | null;
+};
+
+/** Resolve both direct user identity and active shop-staff ownership for inbox visibility. */
+async function getConversationActorContext(userId: string): Promise<ActorContext> {
+  const staffAccess = await getActiveSellerStaffAccess(userId);
+  return {
+    userId,
+    shopSellerId: staffAccess?.sellerId ?? null,
+  };
+}
+
+function conversationParticipantWhere(ctx: ActorContext) {
+  return {
+    OR: [
+      { buyerId: ctx.userId },
+      { sellerId: ctx.userId },
+      ...(ctx.shopSellerId ? [{ sellerId: ctx.shopSellerId }] : []),
+    ],
+  };
+}
+
+function isSellerSideActor(conv: { sellerId: string }, ctx: ActorContext) {
+  return conv.sellerId === ctx.userId || Boolean(ctx.shopSellerId && conv.sellerId === ctx.shopSellerId);
+}
+
+function formatPartnerForRole(
+  conv: {
+    buyer: { id: string; name: string; avatar: string | null };
+    seller: {
+      id: string;
+      name: string;
+      avatar: string | null;
+      sellerProfile?: { shopName: string } | null;
+    };
+  },
+  isBuyer: boolean
+) {
+  return isBuyer
+    ? {
+        id: conv.seller.id,
+        name: conv.seller.sellerProfile?.shopName || conv.seller.name,
+        avatar: conv.seller.avatar,
+      }
+    : conv.buyer;
+}
+
+async function resolveSellerUserByIdOrProfile(rawSellerId: string) {
+  const userSelect = {
+    id: true,
+    role: true,
+    isBanned: true,
+    sellerProfile: { select: { status: true } },
+  } as const;
+
+  let sellerUser = await prisma.user.findUnique({ where: { id: rawSellerId }, select: userSelect });
+  if (!sellerUser) {
+    const profile = await prisma.sellerProfile.findUnique({
+      where: { id: rawSellerId },
+      select: { userId: true },
+    });
+    if (profile) {
+      sellerUser = await prisma.user.findUnique({ where: { id: profile.userId }, select: userSelect });
+    }
+  }
+  return sellerUser;
+}
+
+type ParticipantResolution =
+  | { ok: true; buyerId: string; sellerId: string; productId: string | null }
+  | { ok: false; status: number; message: string };
+
+/** Normalize and validate User <-> Seller conversation creation from either buyer or seller side. */
+async function resolveConversationParticipants(
+  actorUserId: string,
+  payload: z.infer<typeof startSchema>
+): Promise<ParticipantResolution> {
+  if (payload.buyerId) {
+    const sellerAccess =
+      (await getSellerAccessContext(actorUserId, "MANAGE_ORDERS")) ??
+      (await getSellerAccessContext(actorUserId, "MANAGE_PRODUCTS")) ??
+      (await getSellerAccessContext(actorUserId, "VIEW_DASHBOARD"));
+
+    if (!sellerAccess) {
+      return { ok: false, status: 403, message: "Chỉ tài khoản cửa hàng mới có thể mở hội thoại với người mua" };
+    }
+
+    const sellerId = sellerAccess.isAdmin && payload.sellerId ? payload.sellerId : sellerAccess.sellerId;
+    if (payload.sellerId && payload.sellerId !== sellerId && !sellerAccess.isAdmin) {
+      return { ok: false, status: 403, message: "Không khớp tài khoản cửa hàng" };
+    }
+
+    if (payload.buyerId === sellerId || payload.buyerId === actorUserId) {
+      return { ok: false, status: 400, message: "Không thể tự nhắn tin cho chính mình" };
+    }
+
+    const buyer = await prisma.user.findUnique({
+      where: { id: payload.buyerId },
+      select: { id: true, isBanned: true },
+    });
+    if (!buyer || buyer.isBanned) {
+      return { ok: false, status: 404, message: "Không tìm thấy người mua" };
+    }
+
+    if (payload.productId) {
+      const product = await prisma.product.findUnique({
+        where: { id: payload.productId },
+        select: { id: true, sellerId: true },
+      });
+      if (!product) {
+        return { ok: false, status: 404, message: "Không tìm thấy sản phẩm" };
+      }
+      if (!sellerAccess.isAdmin && product.sellerId !== sellerId) {
+        return { ok: false, status: 400, message: "Sản phẩm không thuộc cửa hàng này" };
+      }
+    }
+
+    return { ok: true, buyerId: buyer.id, sellerId, productId: payload.productId ?? null };
+  }
+
+  const product = payload.productId
+    ? await prisma.product.findUnique({
+        where: { id: payload.productId },
+        select: { id: true, sellerId: true },
+      })
+    : null;
+  if (payload.productId && !product) {
+    return { ok: false, status: 404, message: "Không tìm thấy sản phẩm" };
+  }
+
+  const rawSellerId = payload.sellerId || product?.sellerId;
+  if (!rawSellerId) {
+    return { ok: false, status: 400, message: "Thiếu sellerId" };
+  }
+
+  const sellerUser = await resolveSellerUserByIdOrProfile(rawSellerId);
+  if (!sellerUser || sellerUser.isBanned) {
+    return { ok: false, status: 404, message: "Không tìm thấy cửa hàng" };
+  }
+
+  const isSellerAccount =
+    sellerUser.role === "SELLER" ||
+    sellerUser.role === "ADMIN" ||
+    sellerUser.sellerProfile?.status === "APPROVED";
+  if (!isSellerAccount) {
+    return { ok: false, status: 400, message: "Tài khoản nhận tin nhắn chưa mở cửa hàng" };
+  }
+
+  if (product && product.sellerId !== sellerUser.id) {
+    return { ok: false, status: 400, message: "Sản phẩm không thuộc cửa hàng này" };
+  }
+
+  if (sellerUser.id === actorUserId) {
+    return { ok: false, status: 400, message: "Không thể tự nhắn tin cho chính mình" };
+  }
+
+  return { ok: true, buyerId: actorUserId, sellerId: sellerUser.id, productId: product?.id ?? null };
+}
+
 router.post("/", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = startSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ success: false, message: "Thiếu sellerId" });
+      res.status(400).json({ success: false, message: parsed.error.issues[0]?.message || "Thiếu sellerId" });
       return;
     }
 
-    const buyerId = req.user!.userId;
-    const { sellerId, productId } = parsed.data;
-    if (sellerId === buyerId) {
-      res.status(400).json({ success: false, message: "Không thể tự nhắn tin cho chính mình" });
+    const resolution = await resolveConversationParticipants(req.user!.userId, parsed.data);
+    if (!resolution.ok) {
+      res.status(resolution.status).json({ success: false, message: resolution.message });
       return;
     }
 
+    const { buyerId, sellerId, productId } = resolution;
     const existing = await prisma.conversation.findFirst({
       where: {
         buyerId,
@@ -48,7 +237,7 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
       data: {
         buyerId,
         sellerId,
-        productId: productId || null,
+        productId,
       },
     });
 
@@ -60,9 +249,9 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
 
 router.get("/unread-count", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const userId = req.user!.userId;
+    const ctx = await getConversationActorContext(req.user!.userId);
     const convs = await prisma.conversation.findMany({
-      where: { OR: [{ buyerId: userId }, { sellerId: userId }] },
+      where: conversationParticipantWhere(ctx),
       include: {
         messages: {
           orderBy: { createdAt: "desc" },
@@ -75,8 +264,11 @@ router.get("/unread-count", async (req: Request, res: Response, next: NextFuncti
     let unread = 0;
     for (const c of convs) {
       const last = c.messages[0];
-      if (!last || last.senderId === userId) continue;
-      const myRead = c.buyerId === userId ? c.buyerReadAt : c.sellerReadAt;
+      if (!last) continue;
+      const isBuyer = c.buyerId === ctx.userId;
+      const fromOtherSide = isBuyer ? last.senderId !== c.buyerId : last.senderId === c.buyerId;
+      if (!fromOtherSide) continue;
+      const myRead = isBuyer ? c.buyerReadAt : c.sellerReadAt;
       if (last.createdAt > myRead) unread += 1;
     }
 
@@ -88,29 +280,11 @@ router.get("/unread-count", async (req: Request, res: Response, next: NextFuncti
 
 router.get("/", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const userId = req.user!.userId;
+    const ctx = await getConversationActorContext(req.user!.userId);
     const convs = await prisma.conversation.findMany({
-      where: { OR: [{ buyerId: userId }, { sellerId: userId }] },
+      where: conversationParticipantWhere(ctx),
       include: {
-        buyer: { select: { id: true, name: true, avatar: true } },
-        seller: {
-          select: {
-            id: true,
-            name: true,
-            avatar: true,
-            sellerProfile: { select: { shopName: true } },
-          },
-        },
-        product: {
-          select: {
-            id: true,
-            title: true,
-            images: true,
-            price: true,
-            status: true,
-            availabilityStatus: true,
-          },
-        },
+        ...conversationInclude,
         messages: {
           orderBy: { createdAt: "desc" },
           take: 1,
@@ -121,24 +295,28 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
     });
 
     const data = convs.map((c) => {
-      const isBuyer = c.buyerId === userId;
-      const other = isBuyer
-        ? {
-            id: c.seller.id,
-            name: c.seller.sellerProfile?.shopName || c.seller.name,
-            avatar: c.seller.avatar,
-          }
-        : c.buyer;
+      const isBuyer = c.buyerId === ctx.userId;
+      const other = formatPartnerForRole(c, isBuyer);
       const last = c.messages[0] || null;
       const myRead = isBuyer ? c.buyerReadAt : c.sellerReadAt;
-      const unread = last && last.senderId !== userId && last.createdAt > myRead ? 1 : 0;
+      const fromOtherSide = last
+        ? isBuyer
+          ? last.senderId !== c.buyerId
+          : last.senderId === c.buyerId
+        : false;
+      const unread = fromOtherSide && last && last.createdAt > myRead ? 1 : 0;
 
       return {
         id: c.id,
         role: isBuyer ? ("buyer" as const) : ("seller" as const),
         otherUser: other,
         product: c.product,
-        lastMessage: last,
+        lastMessage: last
+          ? {
+              ...last,
+              senderType: last.senderId === c.buyerId ? ("buyer" as const) : ("seller" as const),
+            }
+          : null,
         lastMessageAt: c.lastMessageAt,
         unread,
       };
@@ -153,50 +331,32 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
 router.get("/:id/messages", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const userId = req.user!.userId;
+    const ctx = await getConversationActorContext(req.user!.userId);
     const after = req.query.after ? new Date(String(req.query.after)) : null;
 
     const conv = await prisma.conversation.findUnique({
       where: { id },
-      include: {
-        buyer: { select: { id: true, name: true, avatar: true } },
-        seller: {
-          select: {
-            id: true,
-            name: true,
-            avatar: true,
-            sellerProfile: { select: { shopName: true } },
-          },
-        },
-        product: {
-          select: {
-            id: true,
-            title: true,
-            images: true,
-            price: true,
-            status: true,
-            availabilityStatus: true,
-          },
-        },
-      },
+      include: conversationInclude,
     });
 
     if (!conv) {
       res.status(404).json({ success: false, message: "Không tìm thấy hội thoại" });
       return;
     }
-    if (conv.buyerId !== userId && conv.sellerId !== userId) {
+
+    const isBuyer = conv.buyerId === ctx.userId;
+    const isSeller = !isBuyer && isSellerSideActor(conv, ctx);
+    if (!isBuyer && !isSeller) {
       res.status(403).json({ success: false, message: "Không có quyền truy cập hội thoại" });
       return;
     }
 
-    const isBuyer = conv.buyerId === userId;
     await prisma.conversation.update({
       where: { id },
       data: isBuyer ? { buyerReadAt: new Date() } : { sellerReadAt: new Date() },
     });
 
-    const messages = await prisma.message.findMany({
+    const rawMessages = await prisma.message.findMany({
       where: {
         conversationId: id,
         ...(after && !Number.isNaN(after.getTime()) ? { createdAt: { gt: after } } : {}),
@@ -205,19 +365,18 @@ router.get("/:id/messages", async (req: Request, res: Response, next: NextFuncti
       orderBy: { createdAt: "asc" },
     });
 
+    const messages = rawMessages.map((m) => ({
+      ...m,
+      senderType: m.senderId === conv.buyerId ? ("buyer" as const) : ("seller" as const),
+    }));
+
     res.json({
       success: true,
       data: {
         conversation: {
           id: conv.id,
           role: isBuyer ? "buyer" : "seller",
-          otherUser: isBuyer
-            ? {
-                id: conv.seller.id,
-                name: conv.seller.sellerProfile?.shopName || conv.seller.name,
-                avatar: conv.seller.avatar,
-              }
-            : conv.buyer,
+          otherUser: formatPartnerForRole(conv, isBuyer),
           product: conv.product,
         },
         messages,
@@ -231,7 +390,7 @@ router.get("/:id/messages", async (req: Request, res: Response, next: NextFuncti
 router.post("/:id/messages", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const id = String(req.params.id);
-    const userId = req.user!.userId;
+    const ctx = await getConversationActorContext(req.user!.userId);
     const parsed = messageSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ success: false, message: "Nội dung tin nhắn không hợp lệ" });
@@ -243,16 +402,18 @@ router.post("/:id/messages", async (req: Request, res: Response, next: NextFunct
       res.status(404).json({ success: false, message: "Không tìm thấy hội thoại" });
       return;
     }
-    if (conv.buyerId !== userId && conv.sellerId !== userId) {
+
+    const isBuyer = conv.buyerId === ctx.userId;
+    const isSeller = !isBuyer && isSellerSideActor(conv, ctx);
+    if (!isBuyer && !isSeller) {
       res.status(403).json({ success: false, message: "Không có quyền gửi tin nhắn" });
       return;
     }
 
     const now = new Date();
-    const isBuyer = conv.buyerId === userId;
     const [msg] = await prisma.$transaction([
       prisma.message.create({
-        data: { conversationId: id, senderId: userId, body: parsed.data.body },
+        data: { conversationId: id, senderId: ctx.userId, body: parsed.data.body },
         select: { id: true, senderId: true, body: true, createdAt: true },
       }),
       prisma.conversation.update({
@@ -264,7 +425,13 @@ router.post("/:id/messages", async (req: Request, res: Response, next: NextFunct
       }),
     ]);
 
-    res.status(201).json({ success: true, data: msg });
+    res.status(201).json({
+      success: true,
+      data: {
+        ...msg,
+        senderType: msg.senderId === conv.buyerId ? ("buyer" as const) : ("seller" as const),
+      },
+    });
   } catch (err) {
     next(err);
   }

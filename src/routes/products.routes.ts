@@ -65,6 +65,32 @@ const parseOptionalStringArray = (value: unknown) => {
   }
 };
 
+const MAX_PRODUCT_IMAGES = 10;
+
+const resolveOrderedImages = (
+  existingUrls: string[] | undefined,
+  uploadedUrls: string[],
+  imageOrder: string[] | undefined
+): string[] => {
+  if (imageOrder && imageOrder.length > 0) {
+    const resolved: string[] = [];
+    for (const token of imageOrder) {
+      if (token.startsWith("url:")) {
+        const url = token.slice(4).trim();
+        if (url) resolved.push(url);
+      } else if (token.startsWith("file:")) {
+        const fileIndex = Number(token.slice(5));
+        const url = Number.isInteger(fileIndex) ? uploadedUrls[fileIndex] : undefined;
+        if (url) resolved.push(url);
+      }
+      if (resolved.length >= MAX_PRODUCT_IMAGES) break;
+    }
+    return resolved;
+  }
+
+  return [...(existingUrls ?? []), ...uploadedUrls].slice(0, MAX_PRODUCT_IMAGES);
+};
+
 const createProductSchema = z.object({
   title: z.string().min(3, "Tên sản phẩm tối thiểu 3 ký tự"),
   description: z.string().min(10, "Mô tả tối thiểu 10 ký tự"),
@@ -73,6 +99,7 @@ const createProductSchema = z.object({
   condition: z.enum(["NEW", "LIKE_NEW", "GOOD", "FAIR", "POOR"]),
   quantity: z.coerce.number().int().refine((value) => value === 1, "Quantity must be 1 for second-hand products").optional().default(1),
   images: z.preprocess(parseOptionalStringArray, z.array(z.string()).optional().default([])),
+  imageOrder: z.preprocess(parseOptionalStringArray, z.array(z.string()).optional()),
   brand: z.string().optional(),
   size: z.string().optional(),
   color: z.string().optional(),
@@ -303,21 +330,21 @@ router.post("/", authenticate, uploadProductImages, async (req: Request, res: Re
       }
     }
 
-    const uploadedImages = await Promise.all(
-      productImageFiles.map(async (file) => {
-        const uploaded = await uploadToSupabase(file, "product-images", "products");
-        uploadedProductPaths.push(uploaded.path);
-        return uploaded.publicUrl;
-      })
-    );
+    const uploadedImages = (
+      await Promise.all(
+        productImageFiles.map(async (file) => {
+          const uploaded = await uploadToSupabase(file, "product-images", "products");
+          uploadedProductPaths.push(uploaded.path);
+          return uploaded.publicUrl;
+        })
+      )
+    ).filter((url): url is string => Boolean(url));
 
-    const images = [
-      ...parsed.data.images,
-      ...uploadedImages.filter((url): url is string => Boolean(url)),
-    ];
+    const { imageOrder, images: existingUrls, ...productData } = parsed.data;
+    const images = resolveOrderedImages(existingUrls, uploadedImages, imageOrder);
 
     const product = await prisma.product.create({
-      data: { ...parsed.data, images, sellerId: sellerAccess.sellerId },
+      data: { ...productData, images, sellerId: sellerAccess.sellerId },
       include: productInclude,
     });
     res.status(201).json({ success: true, data: formatProductSeller(product) });
@@ -402,9 +429,15 @@ router.put("/:id", authenticate, uploadProductImages, async (req: Request, res: 
     );
 
     const imageUrls = uploadedImages.filter((url): url is string => Boolean(url));
+    const { imageOrder, images: existingUrls, ...productFields } = parsed.data;
+    const nextImages =
+      imageOrder?.length || imageUrls.length
+        ? resolveOrderedImages(existingUrls, imageUrls, imageOrder)
+        : existingUrls;
+
     const data = {
-      ...parsed.data,
-      ...(imageUrls.length ? { images: [...(parsed.data.images ?? []), ...imageUrls] } : {}),
+      ...productFields,
+      ...(nextImages !== undefined ? { images: nextImages } : {}),
     };
 
     const product = await prisma.product.update({ where: { id: productId }, data, include: productInclude });
