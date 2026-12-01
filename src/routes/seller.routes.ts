@@ -1,7 +1,12 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
-import { getAuctionEligibility, isPremiumSellerSubscriptionActive } from "../lib/auction-eligibility";
+import {
+  PREMIUM_MONTHLY_AUCTION_LIMIT,
+  getAuctionEligibility,
+  isPremiumSellerSubscriptionActive,
+  startOfCurrentMonth,
+} from "../lib/auction-eligibility";
 import { canSell, getSellingUser, sellerBlockedResponse } from "../lib/seller-permissions";
 import {
   formatSellerStaffMember,
@@ -415,13 +420,6 @@ router.get("/application", async (req: Request, res: Response, next: NextFunctio
   }
 });
 
-const startOfCurrentMonth = () => {
-  const date = new Date();
-  date.setDate(1);
-  date.setHours(0, 0, 0, 0);
-  return date;
-};
-
 router.get("/overview", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sellerAccess =
@@ -648,7 +646,7 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
       return;
     }
 
-    const [pendingRequest, monthlyUsedCount, history] = await Promise.all([
+    const [pendingRequest, monthlyUsedCount, monthlyAuctionsUsed, history] = await Promise.all([
       prisma.sellerSubscriptionRequest.findFirst({
         where: {
           sellerProfileId: sellerAccess.sellerProfile.id,
@@ -663,6 +661,13 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
           createdAt: { gte: startOfCurrentMonth() },
         },
       }),
+      prisma.auction.count({
+        where: {
+          sellerId: sellerAccess.sellerId,
+          createdAt: { gte: startOfCurrentMonth() },
+          status: { not: "CANCELLED" },
+        },
+      }),
       prisma.sellerSubscriptionRequest.findMany({
         where: { sellerProfileId: sellerAccess.sellerProfile.id },
         include: subscriptionRequestInclude,
@@ -673,6 +678,7 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
 
     const monthlyFreeProductLimit = Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10);
     const isEffectivePremium = isPremiumSellerSubscriptionActive(sellerAccess.sellerProfile);
+    const monthlyAuctionLimit = isEffectivePremium ? PREMIUM_MONTHLY_AUCTION_LIMIT : 0;
     const isExpired = Boolean(
       sellerAccess.sellerProfile.subscriptionPlan === "PREMIUM" &&
       sellerAccess.sellerProfile.subscriptionExpiresAt &&
@@ -692,6 +698,11 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
         monthlyFreeProductLimit,
         monthlyUsedCount,
         monthlyRemaining: isEffectivePremium ? null : Math.max(0, monthlyFreeProductLimit - monthlyUsedCount),
+        monthlyAuctionLimit,
+        monthlyAuctionsUsed,
+        monthlyAuctionRemaining: isEffectivePremium
+          ? Math.max(0, PREMIUM_MONTHLY_AUCTION_LIMIT - monthlyAuctionsUsed)
+          : 0,
         premiumMonthlyPrice: PREMIUM_MONTHLY_PRICE,
         autoActivateEnabled: isBankVerificationConfigured(),
         bankVerificationConfigured: isBankVerificationConfigured(),

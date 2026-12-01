@@ -3,7 +3,11 @@ import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { formatProductSeller, formatPublicSeller, publicSellerSelect } from "../lib/public-seller";
-import { getAuctionEligibility } from "../lib/auction-eligibility";
+import {
+  PREMIUM_MONTHLY_AUCTION_LIMIT,
+  getAuctionEligibility,
+  startOfCurrentMonth,
+} from "../lib/auction-eligibility";
 import { getSellerAccessContext } from "../lib/seller-staff";
 import { calculateOrderFees } from "../lib/order-fees";
 
@@ -237,6 +241,27 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
         subscriptionExpiresAt: auctionEligibility.subscriptionExpiresAt,
       });
       return;
+    }
+
+    if (!sellerAccess.isAdmin) {
+      const monthlyAuctionsUsed = await prisma.auction.count({
+        where: {
+          sellerId: sellerAccess.sellerId,
+          createdAt: { gte: startOfCurrentMonth() },
+          status: { not: "CANCELLED" },
+        },
+      });
+
+      if (monthlyAuctionsUsed >= PREMIUM_MONTHLY_AUCTION_LIMIT) {
+        res.status(403).json({
+          success: false,
+          message: `Gói Premium cho phép tạo tối đa ${PREMIUM_MONTHLY_AUCTION_LIMIT} phiên đấu giá mỗi tháng. Bạn đã dùng ${monthlyAuctionsUsed}/${PREMIUM_MONTHLY_AUCTION_LIMIT} phiên trong tháng này.`,
+          monthlyAuctionLimit: PREMIUM_MONTHLY_AUCTION_LIMIT,
+          monthlyAuctionsUsed,
+          monthlyAuctionRemaining: 0,
+        });
+        return;
+      }
     }
 
     const status = new Date(startTime) <= new Date() ? "LIVE" : "UPCOMING";

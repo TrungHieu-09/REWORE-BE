@@ -4,6 +4,16 @@ type SellerSubscriptionProfile = {
 } | null;
 
 export const PREMIUM_SELLER_PLAN = "PREMIUM";
+export const PREMIUM_MONTHLY_AUCTION_LIMIT = Number(
+  process.env.PREMIUM_MONTHLY_AUCTION_LIMIT || 4
+);
+
+export const startOfCurrentMonth = (now = new Date()) => {
+  const date = new Date(now);
+  date.setDate(1);
+  date.setHours(0, 0, 0, 0);
+  return date;
+};
 
 export const isPremiumSellerSubscriptionActive = (
   sellerProfile: SellerSubscriptionProfile,
@@ -23,5 +33,6 @@ export const getAuctionEligibility = (sellerProfile: SellerSubscriptionProfile, 
     currentPlan: adminBypass ? PREMIUM_SELLER_PLAN : sellerProfile?.subscriptionPlan || "FREE",
     subscriptionActive: adminBypass ? true : subscriptionActive,
     subscriptionExpiresAt: adminBypass ? null : sellerProfile?.subscriptionExpiresAt || null,
+    monthlyAuctionLimit: eligible ? PREMIUM_MONTHLY_AUCTION_LIMIT : 0,
   };
 };
