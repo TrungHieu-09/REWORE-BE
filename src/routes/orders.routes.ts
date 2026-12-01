@@ -5,20 +5,15 @@ import { prisma } from "../lib/prisma";
 import { uploadToSupabase } from "../lib/supabase-storage";
 import { getPaymentProofUploadFile, PaymentProofUploadFiles, uploadPaymentProofImage } from "../middleware/upload.middleware";
 import { getSellerAccessContext } from "../lib/seller-staff";
+import { PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
 
 const router = Router();
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────
 
-const createOrderSchema = z.object({
-  productId: z.string().min(1, "productId là bắt buộc"),
-  shippingAddress: z.string().min(5, "Địa chỉ giao hàng là bắt buộc"),
-  shippingFee: z.coerce.number().min(0).optional().default(0),
-  note: z.string().optional(),
-});
-
 const updateStatusSchema = z.object({
   status: z.enum(["CONFIRMED", "SHIPPED", "DELIVERED", "COMPLETED", "CANCELLED"]),
+  reason: z.string().trim().max(500).optional(),
 });
 
 const createOrderSchema = z.object({
@@ -55,7 +50,8 @@ const canTransitionOrder = (
   if (order.sellerId === (user.sellerId ?? user.userId)) {
     return (
       (nextStatus === "CONFIRMED" && order.status === "PENDING") ||
-      (nextStatus === "SHIPPED" && ["CONFIRMED", "PAID"].includes(order.status))
+      (nextStatus === "SHIPPED" && ["CONFIRMED", "PAID"].includes(order.status)) ||
+      (nextStatus === "CANCELLED" && order.status === "PENDING" && order.paymentStatus !== "PAID")
     );
   }
   if (order.buyerId === user.userId) {
@@ -67,107 +63,6 @@ const canTransitionOrder = (
   }
   return false;
 };
-
-/**
- * @openapi
- * /api/orders:
- *   post:
- *     tags: [Orders]
- *     summary: Tạo đơn hàng mới (mua sản phẩm trực tiếp)
- *     security:
- *       - bearerAuth: []
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required: [productId, shippingAddress]
- *             properties:
- *               productId: { type: string }
- *               shippingAddress: { type: string }
- *               shippingFee: { type: number, default: 0 }
- *               note: { type: string }
- *     responses:
- *       201:
- *         description: Tạo đơn hàng thành công
- *       400:
- *         description: Validation error hoặc sản phẩm không hợp lệ
- *       403:
- *         description: Không thể mua sản phẩm của chính mình
- *       404:
- *         description: Sản phẩm không tìm thấy
- *       409:
- *         description: Sản phẩm đã không còn hàng
- */
-router.post("/", authenticate, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsed = createOrderSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors });
-      return;
-    }
-
-    const { productId, shippingAddress, shippingFee, note } = parsed.data;
-    const buyerId = req.user!.userId;
-
-    // Lấy thông tin sản phẩm
-    const product = await prisma.product.findUnique({ where: { id: productId } });
-    if (!product) {
-      res.status(404).json({ success: false, message: "Sản phẩm không tìm thấy" });
-      return;
-    }
-
-    // Không cho mua sản phẩm của chính mình
-    if (product.sellerId === buyerId) {
-      res.status(403).json({ success: false, message: "Bạn không thể mua sản phẩm của chính mình" });
-      return;
-    }
-
-    // Chỉ cho mua sản phẩm đang ACTIVE
-    if (product.status !== "ACTIVE") {
-      res.status(409).json({ success: false, message: "Sản phẩm hiện không còn hàng hoặc đang được đấu giá" });
-      return;
-    }
-
-    // Kiểm tra đã có đơn hàng pending cho sản phẩm này chưa
-    const existingOrder = await prisma.order.findFirst({
-      where: { productId, status: { in: ["PENDING", "CONFIRMED", "PAID", "SHIPPED"] } },
-    });
-    if (existingOrder) {
-      res.status(409).json({ success: false, message: "Sản phẩm này đang có đơn hàng đang xử lý" });
-      return;
-    }
-
-    // Tạo order và cập nhật status sản phẩm trong transaction
-    const order = await prisma.$transaction(async (tx) => {
-      const newOrder = await tx.order.create({
-        data: {
-          buyerId,
-          sellerId: product.sellerId,
-          productId,
-          totalPrice: product.price,
-          shippingFee: shippingFee ?? 0,
-          shippingAddress,
-          note: note ?? null,
-          status: "PENDING",
-          paymentStatus: "UNPAID",
-        },
-        include: orderInclude,
-      });
-
-      // Đánh dấu sản phẩm đang được giữ (tạm INACTIVE)
-      await tx.product.update({
-        where: { id: productId },
-        data: { status: "INACTIVE" },
-      });
-
-      return newOrder;
-    });
-
-    res.status(201).json({ success: true, message: "Đặt hàng thành công", data: order });
-  } catch (err) { next(err); }
-});
 
 /**
  * @openapi
@@ -371,6 +266,20 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
  *       404:
  *         description: Không tìm thấy
  */
+router.get("/payment-info", authenticate, (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    data: {
+      configured: Boolean(PLATFORM_BANK_ACCOUNT.accountNumber),
+      bankName: PLATFORM_BANK_ACCOUNT.bankName,
+      bankCode: PLATFORM_BANK_ACCOUNT.bankCode,
+      accountNumber: PLATFORM_BANK_ACCOUNT.accountNumber,
+      accountName: PLATFORM_BANK_ACCOUNT.accountName,
+      memoPrefix: "RW",
+    },
+  });
+});
+
 router.get("/:id", authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const orderId = String(req.params.id);
@@ -468,9 +377,17 @@ router.patch("/:id/status", authenticate, async (req: Request, res: Response, ne
       res.status(400).json({ success: false, message: "Trạng thái không hợp lệ" }); return;
     }
 
-    const { status } = parsed.data;
+    const { status, reason } = parsed.data;
     if (!canTransitionOrder(order, { ...req.user!, sellerId: sellerAccess?.sellerId }, status)) {
       res.status(403).json({ success: false, message: "Không được phép chuyển đơn hàng sang trạng thái này" });
+      return;
+    }
+
+    if (status === "CANCELLED" && isSeller && !isAdmin && (!reason || reason.length < 2)) {
+      res.status(400).json({
+        success: false,
+        message: "Vui lòng nhập lý do hủy đơn hàng",
+      });
       return;
     }
 
@@ -480,9 +397,20 @@ router.patch("/:id/status", authenticate, async (req: Request, res: Response, ne
       ...((status === "DELIVERED" || status === "COMPLETED") && { deliveredAt: now }),
     };
 
+    const cancelNote =
+      status === "CANCELLED" && reason
+        ? [order.note, `[Cancelled by ${isSeller && !isBuyer ? "seller" : "buyer"}]: ${reason}`]
+            .filter(Boolean)
+            .join("\n")
+        : undefined;
+
     const updated = await prisma.order.update({
       where: { id: orderId },
-      data: { status, ...timeFields },
+      data: {
+        status,
+        ...timeFields,
+        ...(cancelNote !== undefined ? { note: cancelNote } : {}),
+      },
       include: orderInclude,
     });
 

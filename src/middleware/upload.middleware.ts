@@ -40,6 +40,15 @@ const paymentProofUpload = createImageUpload(1).fields([
   { name: "proof", maxCount: 1 },
 ]);
 
+const storyMediaUpload = createImageUpload(1).fields([
+  { name: "image", maxCount: 1 },
+  { name: "media", maxCount: 1 },
+]);
+
+const avatarMediaUpload = createImageUpload(1).fields([
+  { name: "avatar", maxCount: 1 },
+]);
+
 export type SellerIdentityUploadFiles = Partial<
   Record<
     "id_card_front" | "id_card_back" | "selfie" | "idCardFrontImage" | "idCardBackImage" | "selfieImage",
@@ -55,6 +64,8 @@ export type SellerIdentityUploadFileSet = {
 
 export type ProductImageUploadFiles = Partial<Record<"images" | "productImages", Express.Multer.File[]>>;
 export type PaymentProofUploadFiles = Partial<Record<"paymentProof" | "proof", Express.Multer.File[]>>;
+export type StoryMediaUploadFiles = Partial<Record<"image" | "media", Express.Multer.File[]>>;
+export type AvatarMediaUploadFiles = Partial<Record<"avatar", Express.Multer.File[]>>;
 
 const runUpload = (
   uploadHandler: ReturnType<ReturnType<typeof createImageUpload>["fields"]>,
@@ -90,6 +101,17 @@ export const uploadPaymentProofImage = (req: Request, res: Response, next: NextF
   runUpload(paymentProofUpload, req, res, next);
 };
 
+export const uploadStoryImage = (req: Request, res: Response, next: NextFunction) => {
+  runUpload(storyMediaUpload, req, res, next);
+};
+
+export const uploadAvatarImage = (req: Request, res: Response, next: NextFunction) => {
+  runUpload(avatarMediaUpload, req, res, next);
+};
+
+export const getAvatarUploadFile = (files?: AvatarMediaUploadFiles) =>
+  files?.avatar?.[0];
+
 export const getSellerIdentityUploadFiles = (files?: SellerIdentityUploadFiles): SellerIdentityUploadFileSet => ({
   idCardFrontFile: files?.id_card_front?.[0] ?? files?.idCardFrontImage?.[0],
   idCardBackFile: files?.id_card_back?.[0] ?? files?.idCardBackImage?.[0],
@@ -103,3 +125,6 @@ export const getProductImageUploadFiles = (files?: ProductImageUploadFiles) => [
 
 export const getPaymentProofUploadFile = (files?: PaymentProofUploadFiles) =>
   files?.paymentProof?.[0] ?? files?.proof?.[0];
+
+export const getStoryMediaUploadFile = (files?: StoryMediaUploadFiles) =>
+  files?.image?.[0] ?? files?.media?.[0];

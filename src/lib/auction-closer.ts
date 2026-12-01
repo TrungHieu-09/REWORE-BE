@@ -57,20 +57,20 @@ export async function closeEndedAuctions(): Promise<void> {
             },
           });
 
-          // Đánh dấu sản phẩm là INACTIVE cho đến khi delivered
+          // Đánh dấu sản phẩm đã bán chờ hoàn tất đơn
           await tx.product.update({
             where: { id: auction.productId },
-            data: { status: "INACTIVE" },
+            data: { status: "SOLD", availabilityStatus: "sold" },
           });
 
           console.log(
             `[AUCTION CLOSER] Auction ${auction.id} ENDED — winner: ${winningBid.bidderId}, amount: ${winningBid.amount}`
           );
         } else {
-          // Không có ai bid → trả product về ACTIVE
+          // Không có ai bid → trả product về ACTIVE và available
           await tx.product.update({
             where: { id: auction.productId },
-            data: { status: "ACTIVE" },
+            data: { status: "ACTIVE", availabilityStatus: "available" },
           });
 
           console.log(`[AUCTION CLOSER] Auction ${auction.id} ENDED — no bids, product restored to ACTIVE.`);
