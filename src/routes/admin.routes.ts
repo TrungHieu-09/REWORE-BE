@@ -1,5 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
+import { randomInt } from "crypto";
 import { z } from "zod";
 import {
   OrderStatus,
@@ -1419,6 +1420,85 @@ router.post("/users", async (req: Request, res: Response, next: NextFunction) =>
     });
 
     res.status(201).json({ success: true, message: "Đã tạo người dùng mới", data: created });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const resetUserPasswordSchema = z.object({
+  password: z
+    .string()
+    .trim()
+    .min(6, "Mật khẩu tối thiểu 6 ký tự")
+    .max(100)
+    .optional(),
+});
+
+const generateTempPassword = () => {
+  const charset = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
+  let suffix = "";
+  for (let i = 0; i < 8; i += 1) {
+    suffix += charset[randomInt(charset.length)];
+  }
+  return `Rw@${suffix}`;
+};
+
+router.patch("/users/:id/reset-password", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = resetUserPasswordSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: parsed.error.issues[0]?.message || "Mật khẩu không hợp lệ",
+        errors: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+
+    const userId = String(req.params.id);
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, role: true },
+    });
+    if (!user) {
+      res.status(404).json({ success: false, message: "Không tìm thấy người dùng" });
+      return;
+    }
+    if (user.role === "ADMIN") {
+      res.status(403).json({
+        success: false,
+        message: "Không thể đặt lại mật khẩu tài khoản ADMIN tại đây.",
+      });
+      return;
+    }
+
+    const nextPassword = parsed.data.password || generateTempPassword();
+    const passwordHash = await bcrypt.hash(nextPassword, 12);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: userId },
+        data: { password: passwordHash },
+      });
+
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "USER_PASSWORD_RESET",
+        targetType: "USER",
+        targetId: userId,
+        note: `Admin reset password for ${user.email}`,
+      });
+    });
+
+    res.json({
+      success: true,
+      message: `Đã đặt lại mật khẩu mới cho ${user.email}`,
+      data: {
+        userId: user.id,
+        email: user.email,
+        temporaryPassword: nextPassword,
+      },
+    });
   } catch (err) {
     next(err);
   }
