@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
+import { activateDueAuctions, finalizeExpiredAuctions } from "../lib/auction-lifecycle";
 import { publicSellerSelect, formatPublicSeller } from "../lib/public-seller";
 import { getSellerAccessContext } from "../lib/seller-staff";
 import { uploadToSupabase } from "../lib/supabase-storage";
@@ -157,6 +158,9 @@ const formatStory = (story: any, viewerId?: string, viewerSellerId?: string | nu
 // GET /api/stories — Feed stories grouped by author (Facebook pattern)
 router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await activateDueAuctions();
+    await finalizeExpiredAuctions();
+
     const viewerId = req.user?.userId;
     const access = viewerId ? await getSellerAccessContext(viewerId) : null;
     const viewerSellerId = access?.sellerId ?? null;

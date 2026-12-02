@@ -6,11 +6,15 @@ import { Prisma } from ".prisma/client";
 import { removeSupabaseObjects, uploadToSupabase } from "../lib/supabase-storage";
 import { getProductImageUploadFiles, ProductImageUploadFiles, uploadProductImages } from "../middleware/upload.middleware";
 import { formatProductSeller, publicSellerSelect } from "../lib/public-seller";
-import { isPremiumSellerSubscriptionActive } from "../lib/auction-eligibility";
+import {
+  FREE_MONTHLY_PRODUCT_LIMIT,
+  isPremiumSellerSubscriptionActive,
+  startOfCurrentMonth,
+} from "../lib/auction-eligibility";
+import { releaseExpiredHolds } from "../lib/product-hold";
 import { getSellerAccessContext } from "../lib/seller-staff";
 
 const router = Router();
-const FREE_MONTHLY_PRODUCT_LIMIT = Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10);
 
 const CATEGORY_ALIASES: Record<string, string[]> = {
   jackets: ["Jackets", "Áo khoác"],
@@ -40,13 +44,6 @@ const buildCategoryFilter = (rawCategory: string): Prisma.ProductWhereInput => {
     };
   }
   return { category: { equals: trimmed, mode: "insensitive" } };
-};
-
-const startOfCurrentMonth = () => {
-  const date = new Date();
-  date.setDate(1);
-  date.setHours(0, 0, 0, 0);
-  return date;
 };
 
 const parseOptionalStringArray = (value: unknown) => {
@@ -173,6 +170,7 @@ const productInclude = {
  */
 router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await releaseExpiredHolds();
     const page = Math.max(1, parseInt(String(req.query.page || 1)));
     const limit = Math.min(100, parseInt(String(req.query.limit || 12)));
     const { category, condition, minPrice, maxPrice, search, sellerId, sortBy, availabilityStatus } = req.query;
@@ -220,7 +218,35 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
       prisma.product.count({ where }),
     ]);
 
-    res.json({ success: true, data: data.map(formatProductSeller), meta: { total, page, limit, totalPages: Math.ceil(total / limit) } });
+    const heldProductIds = data.filter((p) => p.availabilityStatus === "held").map((p) => p.id);
+    const activeHolds = heldProductIds.length
+      ? await prisma.productHold.findMany({
+          where: {
+            productId: { in: heldProductIds },
+            status: "ACTIVE",
+            expiresAt: { gt: new Date() },
+          },
+          select: { productId: true, userId: true, expiresAt: true },
+        })
+      : [];
+    const holdByProductId = new Map(activeHolds.map((h) => [h.productId, h]));
+
+    res.json({
+      success: true,
+      data: data.map((product) => {
+        const activeHold = holdByProductId.get(product.id);
+        return {
+          ...formatProductSeller(product),
+          hold: activeHold
+            ? {
+                expiresAt: activeHold.expiresAt,
+                heldByMe: Boolean(req.user && activeHold.userId === req.user.userId),
+              }
+            : null,
+        };
+      }),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    });
   } catch (err) { next(err); }
 });
 
@@ -244,6 +270,7 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
 router.get("/:id", optionalAuthenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const productId = String(req.params.id);
+    await releaseExpiredHolds(productId);
     const product = await prisma.product.findUnique({
       where: { id: productId },
       include: { ...productInclude, auction: true },

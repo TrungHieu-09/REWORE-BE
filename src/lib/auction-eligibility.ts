@@ -4,6 +4,9 @@ type SellerSubscriptionProfile = {
 } | null;
 
 export const PREMIUM_SELLER_PLAN = "PREMIUM";
+export const FREE_MONTHLY_PRODUCT_LIMIT = Number(
+  process.env.FREE_MONTHLY_PRODUCT_LIMIT || 25
+);
 export const PREMIUM_MONTHLY_AUCTION_LIMIT = Number(
   process.env.PREMIUM_MONTHLY_AUCTION_LIMIT || 4
 );

@@ -9,7 +9,11 @@ import {
   startOfCurrentMonth,
 } from "../lib/auction-eligibility";
 import { getSellerAccessContext } from "../lib/seller-staff";
-import { calculateOrderFees } from "../lib/order-fees";
+import {
+  activateDueAuctions,
+  finalizeAuction,
+  finalizeExpiredAuctions,
+} from "../lib/auction-lifecycle";
 
 const router = Router();
 
@@ -32,73 +36,6 @@ const formatAuctionSeller = <T extends { product?: Parameters<typeof formatProdu
   product: auction.product ? formatProductSeller(auction.product) : auction.product,
   seller: formatPublicSeller(auction.seller),
 });
-
-const finalizeAuction = async (auctionId: string) =>
-  prisma.$transaction(async (tx) => {
-    const auction = await tx.auction.findUnique({
-      where: { id: auctionId },
-      include: { product: true },
-    });
-
-    if (!auction) return null;
-    if (auction.status === "ENDED" || auction.status === "CANCELLED") return auction;
-    if (auction.endTime > new Date()) return auction;
-
-    const winningBid = await tx.bid.findFirst({
-      where: { auctionId, isWinning: true },
-      orderBy: { amount: "desc" },
-    });
-
-    if (!winningBid) {
-      await tx.product.update({
-        where: { id: auction.productId },
-        data: { status: "ACTIVE", availabilityStatus: "available" },
-      });
-      return tx.auction.update({
-        where: { id: auctionId },
-        data: { status: "ENDED", winnerId: null },
-      });
-    }
-
-    await tx.product.update({
-      where: { id: auction.productId },
-      data: { status: "SOLD", availabilityStatus: "sold" },
-    });
-
-    await tx.order.upsert({
-      where: { auctionId },
-      update: {},
-      create: {
-        buyerId: winningBid.bidderId,
-        sellerId: auction.sellerId,
-        productId: auction.productId,
-        auctionId,
-        totalPrice: winningBid.amount,
-        shippingFee: 0,
-        ...calculateOrderFees(winningBid.amount),
-        paymentStatus: "UNPAID",
-        status: "PENDING",
-      },
-    });
-
-    return tx.auction.update({
-      where: { id: auctionId },
-      data: { status: "ENDED", winnerId: winningBid.bidderId },
-    });
-  });
-
-const finalizeExpiredAuctions = async () => {
-  const expired = await prisma.auction.findMany({
-    where: {
-      status: { in: ["LIVE", "UPCOMING"] },
-      endTime: { lte: new Date() },
-    },
-    select: { id: true },
-    take: 25,
-  });
-
-  await Promise.all(expired.map((auction) => finalizeAuction(auction.id)));
-};
 
 /**
  * @openapi
@@ -125,6 +62,7 @@ const finalizeExpiredAuctions = async () => {
  */
 router.get("/", async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await activateDueAuctions();
     await finalizeExpiredAuctions();
 
     const page = Math.max(1, parseInt(String(req.query.page || 1)));
@@ -165,6 +103,7 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
 router.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const auctionId = String(req.params.id);
+    await activateDueAuctions(auctionId);
     await finalizeAuction(auctionId);
 
     const auction = await prisma.auction.findUnique({

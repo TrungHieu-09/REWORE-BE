@@ -7,6 +7,8 @@ import { getPaymentProofUploadFile, PaymentProofUploadFiles, uploadPaymentProofI
 import { getSellerAccessContext } from "../lib/seller-staff";
 import { PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
 import { calculateOrderFees } from "../lib/order-fees";
+import { HOLD_PURCHASE_BONUS, releaseExpiredHolds } from "../lib/product-hold";
+import { adjustUserReputation } from "../lib/reputation";
 
 const router = Router();
 
@@ -30,26 +32,6 @@ const orderInclude = {
   seller: { select: { id: true, name: true, avatar: true, email: true, phone: true } },
   product: { select: { id: true, title: true, images: true, category: true, price: true, status: true, availabilityStatus: true } },
   auction: { select: { id: true, currentBid: true, endTime: true } },
-};
-
-const releaseExpiredHoldForProduct = async (productId: string) => {
-  const now = new Date();
-  const expired = await prisma.productHold.findMany({
-    where: { productId, status: "ACTIVE", expiresAt: { lte: now } },
-    select: { id: true },
-  });
-  if (expired.length === 0) return;
-
-  await prisma.$transaction([
-    prisma.productHold.updateMany({
-      where: { id: { in: expired.map((h) => h.id) } },
-      data: { status: "EXPIRED" },
-    }),
-    prisma.product.updateMany({
-      where: { id: productId, status: "ACTIVE", availabilityStatus: "held" },
-      data: { availabilityStatus: "available" },
-    }),
-  ]);
 };
 
 const productIsBuyable = (
@@ -183,7 +165,7 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
       return;
     }
 
-    await releaseExpiredHoldForProduct(parsed.data.productId);
+    await releaseExpiredHolds(parsed.data.productId);
 
     const product = await prisma.product.findUnique({
       where: { id: parsed.data.productId },
@@ -281,6 +263,16 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
           productId: product.id,
         },
       });
+
+      if (activeUserHold) {
+        await adjustUserReputation(tx, {
+          userId: req.user!.userId,
+          delta: HOLD_PURCHASE_BONUS,
+          reason: "HOLD_CONVERTED",
+          orderId: created.id,
+          note: "Mua sản phẩm đang giữ trong vòng 1 giờ",
+        });
+      }
 
       return created;
     });

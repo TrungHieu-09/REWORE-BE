@@ -2,40 +2,18 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
+import {
+  HOLD_DURATION_MINUTES,
+  HOLD_MAX_ACTIVE,
+  HOLD_MIN_REPUTATION,
+  releaseExpiredHolds,
+} from "../lib/product-hold";
 
 const router = Router();
-const HOLD_DURATION_MINUTES = Number(process.env.HOLD_DURATION_MINUTES || 15);
-const HOLD_MAX_ACTIVE = Number(process.env.HOLD_MAX_ACTIVE || 3);
-const HOLD_MIN_REPUTATION = Number(process.env.HOLD_MIN_REPUTATION || 70);
 
 const createHoldSchema = z.object({
   productId: z.string().min(1),
 });
-
-const releaseExpiredHolds = async () => {
-  const now = new Date();
-  const expired = await prisma.productHold.findMany({
-    where: { status: "ACTIVE", expiresAt: { lte: now } },
-    select: { id: true, productId: true },
-    take: 50,
-  });
-  if (expired.length === 0) return;
-
-  await prisma.$transaction([
-    prisma.productHold.updateMany({
-      where: { id: { in: expired.map((h) => h.id) } },
-      data: { status: "EXPIRED" },
-    }),
-    prisma.product.updateMany({
-      where: {
-        id: { in: expired.map((h) => h.productId) },
-        availabilityStatus: "held",
-        status: "ACTIVE",
-      },
-      data: { availabilityStatus: "available" },
-    }),
-  ]);
-};
 
 router.post("/", authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -49,13 +27,17 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
     const userId = req.user!.userId;
     const { productId } = parsed.data;
 
-    const [user, product, activeCount] = await Promise.all([
+    const [user, product, activeCount, activeProductHold] = await Promise.all([
       prisma.user.findUnique({ where: { id: userId }, select: { id: true, reputation: true } }),
       prisma.product.findUnique({
         where: { id: productId },
         include: { seller: { include: { sellerProfile: { select: { shopName: true } } } } },
       }),
       prisma.productHold.count({ where: { userId, status: "ACTIVE", expiresAt: { gt: new Date() } } }),
+      prisma.productHold.findFirst({
+        where: { productId, status: "ACTIVE", expiresAt: { gt: new Date() } },
+        select: { id: true, userId: true },
+      }),
     ]);
 
     if (!user || !product) {
@@ -73,6 +55,17 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
       });
       return;
     }
+    if (activeProductHold && activeProductHold.userId === userId) {
+      res.status(409).json({ success: false, message: "Bạn đang giữ sản phẩm này rồi" });
+      return;
+    }
+    if (product.availabilityStatus === "held" || activeProductHold) {
+      res.status(409).json({
+        success: false,
+        message: "Sản phẩm này đang được người dùng khác giữ",
+      });
+      return;
+    }
     if (product.status !== "ACTIVE" || product.availabilityStatus !== "available") {
       res.status(409).json({ success: false, message: "Sản phẩm hiện không sẵn sàng để giữ" });
       return;
@@ -85,9 +78,16 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
       return;
     }
 
-    const expiresAt = new Date(Date.now() + HOLD_DURATION_MINUTES * 60 * 1000);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + HOLD_DURATION_MINUTES * 60 * 1000);
 
     const hold = await prisma.$transaction(async (tx) => {
+      const concurrentActive = await tx.productHold.findFirst({
+        where: { productId, status: "ACTIVE", expiresAt: { gt: now } },
+        select: { id: true },
+      });
+      if (concurrentActive) return null;
+
       const locked = await tx.product.updateMany({
         where: { id: productId, status: "ACTIVE", availabilityStatus: "available" },
         data: { availabilityStatus: "held" },
@@ -112,13 +112,19 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
     });
 
     if (!hold) {
-      res.status(409).json({ success: false, message: "Sản phẩm hiện không sẵn sàng để giữ" });
+      res.status(409).json({
+        success: false,
+        message: "Sản phẩm này đang được người dùng khác giữ",
+      });
       return;
     }
 
     res.status(201).json({
       success: true,
-      message: `Đã giữ sản phẩm trong ${HOLD_DURATION_MINUTES} phút`,
+      message:
+        HOLD_DURATION_MINUTES === 60
+          ? "Đã giữ sản phẩm trong 1 giờ (60 phút)"
+          : `Đã giữ sản phẩm trong ${HOLD_DURATION_MINUTES} phút`,
       data: {
         ...hold,
         product: {

@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
 import {
+  FREE_MONTHLY_PRODUCT_LIMIT,
   PREMIUM_MONTHLY_AUCTION_LIMIT,
   getAuctionEligibility,
   isPremiumSellerSubscriptionActive,
@@ -434,7 +435,7 @@ router.get("/overview", async (req: Request, res: Response, next: NextFunction) 
     }
 
     const sellerId = sellerAccess.sellerId;
-    const monthlyLimit = Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10);
+    const monthlyLimit = FREE_MONTHLY_PRODUCT_LIMIT;
     const monthStart = startOfCurrentMonth();
 
     const [shopOwner, products, orders, auctions, monthlyUsedCount] = await Promise.all([
@@ -676,7 +677,7 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
       }),
     ]);
 
-    const monthlyFreeProductLimit = Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10);
+    const monthlyFreeProductLimit = FREE_MONTHLY_PRODUCT_LIMIT;
     const isEffectivePremium = isPremiumSellerSubscriptionActive(sellerAccess.sellerProfile);
     const monthlyAuctionLimit = isEffectivePremium ? PREMIUM_MONTHLY_AUCTION_LIMIT : 0;
     const isExpired = Boolean(
@@ -1475,6 +1476,7 @@ router.get("/reports", async (req: Request, res: Response, next: NextFunction) =
       where: {
         sellerId: access.sellerId,
         paymentStatus: "PAID",
+        status: { not: "CANCELLED" },
         createdAt: { gte: start },
       },
       include: {

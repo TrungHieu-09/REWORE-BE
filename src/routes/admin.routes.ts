@@ -15,6 +15,12 @@ import {
 } from ".prisma/client";
 import { authenticate, requireRole } from "../middleware/auth.middleware";
 import { createAdminActionLog } from "../lib/admin-action-log";
+import { FREE_MONTHLY_PRODUCT_LIMIT } from "../lib/auction-eligibility";
+import {
+  HOLD_DURATION_MINUTES,
+  HOLD_MAX_ACTIVE,
+  HOLD_MIN_REPUTATION,
+} from "../lib/product-hold";
 import { sendSellerReviewResultEmail } from "../lib/email";
 import { prisma } from "../lib/prisma";
 import { activateSubscriptionRequest, PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
@@ -1577,16 +1583,16 @@ router.get("/settings", async (_req: Request, res: Response, next: NextFunction)
             max: 100,
             minToSell: 60,
             minToBuy: 50,
-            newSellerListingLimit: Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10),
+            newSellerListingLimit: FREE_MONTHLY_PRODUCT_LIMIT,
             unpaidOrderHours: 24,
             shipDeadlineDays: 3,
           },
-          rules: { COMPLETED_ORDER: 5, PAID_ON_TIME: 2, CANCELLED_UNPAID: -10, LATE_SHIPMENT: -5 },
+          rules: { COMPLETED_ORDER: 5, PAID_ON_TIME: 2, CANCELLED_UNPAID: -10, LATE_SHIPMENT: -5, HOLD_EXPIRED: -5, HOLD_CONVERTED: 5 },
         },
         holds: {
-          durationMinutes: Number(process.env.HOLD_DURATION_MINUTES || 15),
-          maxActive: Number(process.env.HOLD_MAX_ACTIVE || 3),
-          minReputation: Number(process.env.HOLD_MIN_REPUTATION || 70),
+          durationMinutes: HOLD_DURATION_MINUTES,
+          maxActive: HOLD_MAX_ACTIVE,
+          minReputation: HOLD_MIN_REPUTATION,
         },
         integrations: {
           supabaseStorage: Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)),

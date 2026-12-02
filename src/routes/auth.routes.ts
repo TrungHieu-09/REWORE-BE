@@ -7,7 +7,10 @@ import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { sendOtpEmail } from "../lib/email";
 import { cleanupExpiredPendingRegistrations } from "../lib/pending-registration-cleanup";
-import { isPremiumSellerSubscriptionActive } from "../lib/auction-eligibility";
+import {
+  FREE_MONTHLY_PRODUCT_LIMIT,
+  isPremiumSellerSubscriptionActive,
+} from "../lib/auction-eligibility";
 import { appendSellerStaffAccess } from "../lib/seller-staff";
 
 const router = Router();
@@ -265,7 +268,7 @@ router.post("/register", async (req: Request, res: Response, next: NextFunction)
     const hashedPassword = await bcrypt.hash(password, 12);
 
     const user = await prisma.user.create({
-      data: { email, password: hashedPassword, name, isVerified: false },
+      data: { email, password: hashedPassword, name, isVerified: false, reputation: 80 },
       select: { id: true, email: true, name: true },
     });
 
@@ -598,12 +601,14 @@ router.get("/reputation", authenticate, async (req: Request, res: Response, next
         score: user?.reputation ?? 80,
         minToSell: 60,
         minToBuy: 50,
-        newSellerListingLimit: Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10),
+        newSellerListingLimit: FREE_MONTHLY_PRODUCT_LIMIT,
         rules: {
           COMPLETED_ORDER: 5,
           PAID_ON_TIME: 2,
           CANCELLED_UNPAID: -10,
           LATE_SHIPMENT: -5,
+          HOLD_EXPIRED: -5,
+          HOLD_CONVERTED: 5,
         },
         events,
       },
