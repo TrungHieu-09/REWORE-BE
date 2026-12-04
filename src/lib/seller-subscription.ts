@@ -34,6 +34,21 @@ export const generateSubscriptionTransferCode = (
   return `RWPREM${shopSuffix}${durationMonths}M${timeSuffix}`;
 };
 
+export const formatSubscriptionPackageLabel = (durationMonths: number) =>
+  `Premium ${durationMonths} thang`;
+
+export const extractSubscriptionTransferCode = (value: string) =>
+  value.trim().split(/\s+-\s+/)[0]?.trim() || value.trim();
+
+export const buildSubscriptionTransferContent = (
+  paymentReference: string,
+  durationMonths?: number
+) => {
+  const code = extractSubscriptionTransferCode(paymentReference);
+  if (!durationMonths || durationMonths <= 0) return code;
+  return `${code} - ${formatSubscriptionPackageLabel(durationMonths)}`;
+};
+
 export const buildPremiumQrUrl = (amount: number, transferContent: string) =>
   `https://img.vietqr.io/image/${encodeURIComponent(PLATFORM_BANK_ACCOUNT.bankCode)}-${encodeURIComponent(
     PLATFORM_BANK_ACCOUNT.accountNumber
@@ -41,12 +56,23 @@ export const buildPremiumQrUrl = (amount: number, transferContent: string) =>
     transferContent
   )}&accountName=${encodeURIComponent(PLATFORM_BANK_ACCOUNT.accountName)}`;
 
-export const buildPremiumPaymentInstruction = (amount: number, transferContent: string) => ({
-  ...PLATFORM_BANK_ACCOUNT,
-  amount,
-  transferContent,
-  qrUrl: buildPremiumQrUrl(amount, transferContent),
-});
+export const buildPremiumPaymentInstruction = (
+  amount: number,
+  transferCodeOrContent: string,
+  durationMonths?: number
+) => {
+  const transferCode = extractSubscriptionTransferCode(transferCodeOrContent);
+  const transferContent = buildSubscriptionTransferContent(transferCode, durationMonths);
+  return {
+    ...PLATFORM_BANK_ACCOUNT,
+    amount,
+    transferCode,
+    packageLabel:
+      durationMonths && durationMonths > 0 ? formatSubscriptionPackageLabel(durationMonths) : undefined,
+    transferContent,
+    qrUrl: buildPremiumQrUrl(amount, transferContent),
+  };
+};
 
 export interface VerifiedBankMatch {
   matched: boolean;
@@ -59,14 +85,16 @@ export interface VerifiedBankMatch {
   requiresSetup?: boolean;
 }
 
-const normalizeTransferText = (value: string) =>
+export const normalizeTransferText = (value: string) =>
   value.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
 export async function verifyBankTransferViaGateway(params: {
   transferContent: string;
   expectedAmount: number;
 }): Promise<VerifiedBankMatch> {
-  const expectedCode = normalizeTransferText(params.transferContent);
+  const expectedCode = normalizeTransferText(
+    extractSubscriptionTransferCode(params.transferContent)
+  );
   if (expectedCode.length < 6) {
     return { matched: false, provider: null, reason: "Mã nội dung chuyển khoản không hợp lệ." };
   }

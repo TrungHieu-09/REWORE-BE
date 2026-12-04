@@ -22,9 +22,12 @@ import {
   PREMIUM_MONTHLY_PRICE,
   activateSubscriptionRequest,
   buildPremiumPaymentInstruction,
+  buildSubscriptionTransferContent,
+  extractSubscriptionTransferCode,
   generateSubscriptionTransferCode,
   getConfiguredBankProvider,
   isBankVerificationConfigured,
+  normalizeTransferText,
   verifyBankTransferViaGateway,
 } from "../lib/seller-subscription";
 import { authenticate } from "../middleware/auth.middleware";
@@ -179,9 +182,12 @@ router.post("/subscription-webhook", async (req: Request, res: Response, next: N
       take: 100,
     });
 
+    const normalizedContent = normalizeTransferText(contentText);
     const matched = pendingRequests.find((item) => {
-      const ref = (item.paymentReference || "").trim().toUpperCase();
-      return ref.length >= 6 && contentText.includes(ref) && amount >= Number(item.amount || 0);
+      const ref = normalizeTransferText(
+        extractSubscriptionTransferCode(item.paymentReference || "")
+      );
+      return ref.length >= 6 && normalizedContent.includes(ref) && amount >= Number(item.amount || 0);
     });
 
     if (!matched) {
@@ -717,7 +723,8 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
                 generateSubscriptionTransferCode(
                   sellerAccess.sellerProfile.id,
                   pendingRequest.durationMonths
-                )
+                ),
+              pendingRequest.durationMonths
             )
           : null,
       },
@@ -806,7 +813,9 @@ router.post("/subscription-requests", async (req: Request, res: Response, next: 
     const sellerProfileId = seller!.sellerProfile!.id;
     const amount = parsed.data.durationMonths * PREMIUM_MONTHLY_PRICE;
     const defaultRef = generateSubscriptionTransferCode(sellerProfileId, parsed.data.durationMonths);
-    const paymentReference = parsed.data.paymentReference || defaultRef;
+    const paymentReference = extractSubscriptionTransferCode(
+      parsed.data.paymentReference || defaultRef
+    );
 
     // Replace any unpaid PENDING intent so the seller can switch package duration cleanly.
     const request = await prisma.$transaction(async (tx) => {
@@ -834,7 +843,11 @@ router.post("/subscription-requests", async (req: Request, res: Response, next: 
       success: true,
       message: "Payment QR generated for Premium subscription",
       data: request,
-      paymentInstruction: buildPremiumPaymentInstruction(amount, paymentReference),
+      paymentInstruction: buildPremiumPaymentInstruction(
+        amount,
+        paymentReference,
+        parsed.data.durationMonths
+      ),
     });
   } catch (err) {
     next(err);
@@ -976,8 +989,13 @@ router.post(
       const expectedAmount = Number(
         existing.amount || existing.durationMonths * PREMIUM_MONTHLY_PRICE
       );
-      const transferContent =
-        (existing.paymentReference || parsed.data.paymentReference || "").trim();
+      const transferCode = extractSubscriptionTransferCode(
+        (existing.paymentReference || parsed.data.paymentReference || "").trim()
+      );
+      const transferContent = buildSubscriptionTransferContent(
+        transferCode,
+        existing.durationMonths
+      );
 
       const verification = await verifyBankTransferViaGateway({
         transferContent,
