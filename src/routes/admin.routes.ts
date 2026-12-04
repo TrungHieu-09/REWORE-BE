@@ -630,6 +630,39 @@ router.post("/subscription-requests/:id/reject", async (req: Request, res: Respo
   }
 });
 
+router.delete("/subscription-requests/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const requestId = String(req.params.id);
+    const existing = await prisma.sellerSubscriptionRequest.findUnique({
+      where: { id: requestId },
+      include: { sellerProfile: { select: { shopName: true } } },
+    });
+
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Không tìm thấy giao dịch kích hoạt gói" });
+      return;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.sellerSubscriptionRequest.delete({ where: { id: requestId } });
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "SELLER_SUBSCRIPTION_REQUEST_DELETE",
+        targetType: "SELLER_SUBSCRIPTION_REQUEST",
+        targetId: requestId,
+        note: `Deleted ${existing.plan} (${existing.durationMonths}m) for ${existing.sellerProfile.shopName}${existing.paymentReference ? ` [${existing.paymentReference}]` : ""}`,
+      });
+    });
+
+    res.json({
+      success: true,
+      message: "Đã xoá giao dịch kích hoạt gói Premium",
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 const adminUserSelect = {
   id: true,
   email: true,
