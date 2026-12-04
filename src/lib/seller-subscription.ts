@@ -21,7 +21,11 @@ export const isBankVerificationConfigured = () => getConfiguredBankProvider() !=
 
 export const addMonths = (value: Date, months: number) => {
   const date = new Date(value);
+  const originalDay = date.getDate();
   date.setMonth(date.getMonth() + months);
+  if (date.getDate() !== originalDay) {
+    date.setDate(0);
+  }
   return date;
 };
 
@@ -44,9 +48,12 @@ export const buildSubscriptionTransferContent = (
   paymentReference: string,
   durationMonths?: number
 ) => {
-  const code = extractSubscriptionTransferCode(paymentReference);
-  if (!durationMonths || durationMonths <= 0) return code;
-  return `${code} - ${formatSubscriptionPackageLabel(durationMonths)}`;
+  if (durationMonths && durationMonths > 0) {
+    return formatSubscriptionPackageLabel(durationMonths);
+  }
+  const trimmed = paymentReference.trim();
+  const parts = trimmed.split(/\s+-\s+/);
+  return parts.length > 1 ? parts.slice(1).join(" - ").trim() : trimmed;
 };
 
 export const buildPremiumQrUrl = (amount: number, transferContent: string) =>
@@ -61,14 +68,14 @@ export const buildPremiumPaymentInstruction = (
   transferCodeOrContent: string,
   durationMonths?: number
 ) => {
-  const transferCode = extractSubscriptionTransferCode(transferCodeOrContent);
-  const transferContent = buildSubscriptionTransferContent(transferCode, durationMonths);
+  const packageLabel =
+    durationMonths && durationMonths > 0 ? formatSubscriptionPackageLabel(durationMonths) : undefined;
+  const transferContent = buildSubscriptionTransferContent(transferCodeOrContent, durationMonths);
   return {
     ...PLATFORM_BANK_ACCOUNT,
     amount,
-    transferCode,
-    packageLabel:
-      durationMonths && durationMonths > 0 ? formatSubscriptionPackageLabel(durationMonths) : undefined,
+    transferCode: packageLabel ?? transferContent,
+    packageLabel: packageLabel ?? transferContent,
     transferContent,
     qrUrl: buildPremiumQrUrl(amount, transferContent),
   };
@@ -241,6 +248,7 @@ export async function activateSubscriptionRequest(
   params: {
     requestId: string;
     sellerProfileId: string;
+    currentPlan?: string | null;
     currentExpiresAt: Date | null;
     durationMonths: number;
     reviewedBy?: string | null;
@@ -250,10 +258,13 @@ export async function activateSubscriptionRequest(
   }
 ) {
   const now = new Date();
-  const baseDate =
-    params.currentExpiresAt && params.currentExpiresAt > now
-      ? params.currentExpiresAt
-      : now;
+  const hasActiveTimedExpiry = Boolean(
+    (params.currentPlan ?? "PREMIUM") === "PREMIUM" &&
+      params.currentExpiresAt &&
+      params.currentExpiresAt > now
+  );
+  const previousExpiresAt = hasActiveTimedExpiry ? params.currentExpiresAt : null;
+  const baseDate = previousExpiresAt ?? now;
   const subscriptionExpiresAt =
     params.customExpiresAt ?? addMonths(baseDate, params.durationMonths);
 
@@ -278,7 +289,11 @@ export async function activateSubscriptionRequest(
     },
   });
 
-  return { subscriptionExpiresAt };
+  return {
+    subscriptionExpiresAt,
+    wasStacked: hasActiveTimedExpiry,
+    previousExpiresAt,
+  };
 }
 
 export async function resolvePrimaryAdminId(tx: Prisma.TransactionClient) {

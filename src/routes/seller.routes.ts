@@ -25,6 +25,7 @@ import {
   buildPremiumPaymentInstruction,
   buildSubscriptionTransferContent,
   extractSubscriptionTransferCode,
+  formatSubscriptionPackageLabel,
   generateSubscriptionTransferCode,
   getConfiguredBankProvider,
   isBankVerificationConfigured,
@@ -680,7 +681,7 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
         where: { sellerProfileId: sellerAccess.sellerProfile.id },
         include: subscriptionRequestInclude,
         orderBy: { createdAt: "desc" },
-        take: 10,
+        take: 50,
       }),
     ]);
 
@@ -813,17 +814,16 @@ router.post("/subscription-requests", async (req: Request, res: Response, next: 
 
     const sellerProfileId = seller!.sellerProfile!.id;
     const amount = parsed.data.durationMonths * PREMIUM_MONTHLY_PRICE;
-    const defaultRef = generateSubscriptionTransferCode(sellerProfileId, parsed.data.durationMonths);
-    const paymentReference = extractSubscriptionTransferCode(
-      parsed.data.paymentReference || defaultRef
-    );
+    const packageLabel = formatSubscriptionPackageLabel(parsed.data.durationMonths);
+    const paymentReference = parsed.data.paymentReference?.trim() || packageLabel;
 
-    // Replace any unpaid PENDING intent so the seller can switch package duration cleanly.
+    // Replace only unreported PENDING drafts so already-reported requests remain queued for Admin.
     const request = await prisma.$transaction(async (tx) => {
       await tx.sellerSubscriptionRequest.deleteMany({
         where: {
           sellerProfileId,
           status: "PENDING",
+          note: null,
         },
       });
 
@@ -842,7 +842,7 @@ router.post("/subscription-requests", async (req: Request, res: Response, next: 
 
     res.status(201).json({
       success: true,
-      message: "Payment QR generated for Premium subscription",
+      message: `Đã tạo mã VietQR cho gói ${packageLabel}`,
       data: request,
       paymentInstruction: buildPremiumPaymentInstruction(
         amount,

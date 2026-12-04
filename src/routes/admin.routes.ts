@@ -665,10 +665,15 @@ router.post("/subscription-requests/:id/approve", async (req: Request, res: Resp
       ? new Date(parsed.data.expiresAt)
       : undefined;
 
-    const { updated: request, subscriptionExpiresAt } = await prisma.$transaction(async (tx) => {
-      const { subscriptionExpiresAt: nextExpiresAt } = await activateSubscriptionRequest(tx, {
+    const { updated: request, subscriptionExpiresAt, wasStacked, previousExpiresAt } = await prisma.$transaction(async (tx) => {
+      const {
+        subscriptionExpiresAt: nextExpiresAt,
+        wasStacked: stacked,
+        previousExpiresAt: prevExpiresAt,
+      } = await activateSubscriptionRequest(tx, {
         requestId,
         sellerProfileId: existing.sellerProfileId,
+        currentPlan: existing.sellerProfile.subscriptionPlan,
         currentExpiresAt: existing.sellerProfile.subscriptionExpiresAt,
         durationMonths: existing.durationMonths,
         reviewedBy: req.user!.userId,
@@ -685,13 +690,20 @@ router.post("/subscription-requests/:id/approve", async (req: Request, res: Resp
         actionType: "SELLER_SUBSCRIPTION_REQUEST_APPROVE",
         targetType: "SELLER_SUBSCRIPTION_REQUEST",
         targetId: requestId,
-        note: parsed.data.note || `Approved ${existing.plan} for ${existing.durationMonths} month(s)`,
+        note:
+          parsed.data.note ||
+          `${stacked ? "Extended" : "Approved"} ${existing.plan} for ${existing.durationMonths} month(s)`,
       });
 
       const memoText = buildSubscriptionTransferContent(
         existing.paymentReference || existing.id,
         existing.durationMonths
       );
+      const statusDetail =
+        stacked && prevExpiresAt
+          ? `Admin đã kiểm tra chuyển khoản và cộng dồn thêm ${existing.durationMonths} tháng gói Premium (từ ${prevExpiresAt.toLocaleDateString("vi-VN")} đến ${nextExpiresAt.toLocaleDateString("vi-VN")}).`
+          : `Admin đã kiểm tra chuyển khoản và kích hoạt thành công gói Premium ${existing.durationMonths} tháng. Hiệu lực đến: ${nextExpiresAt.toLocaleDateString("vi-VN")}.`;
+
       await appendAdminSellerMessage(tx, {
         sellerUserId: existing.sellerProfile.userId,
         senderId: req.user!.userId,
@@ -700,18 +712,22 @@ router.post("/subscription-requests/:id/approve", async (req: Request, res: Resp
           `[Đã kích hoạt gói Seller Premium ${existing.durationMonths} tháng]`,
           `Shop: ${existing.sellerProfile.shopName}`,
           `Nội dung CK: ${memoText}`,
-          `Admin đã kiểm tra chuyển khoản và kích hoạt thành công gói Premium. Hiệu lực đến: ${nextExpiresAt.toLocaleDateString("vi-VN")}.`,
+          statusDetail,
         ].join("\n"),
       });
 
-      return { updated, subscriptionExpiresAt: nextExpiresAt };
+      return { updated, subscriptionExpiresAt: nextExpiresAt, wasStacked: stacked, previousExpiresAt: prevExpiresAt };
     });
 
     res.json({
       success: true,
-      message: "Seller Premium request approved",
+      message: wasStacked
+        ? `Đã cộng dồn +${existing.durationMonths} tháng gói Premium`
+        : "Seller Premium request approved",
       data: request,
       subscriptionExpiresAt,
+      wasStacked,
+      previousExpiresAt,
     });
   } catch (err) {
     next(err);
