@@ -290,6 +290,110 @@ router.get("/sellers/:id", async (req: Request, res: Response, next: NextFunctio
   }
 });
 
+const updateSellerSchema = z.object({
+  shopName: z.string().trim().min(2, "Tên shop tối thiểu 2 ký tự").optional(),
+  bankName: z.string().trim().max(120).optional(),
+  bankAccountNumber: z.string().trim().max(50).optional(),
+  bankAccountName: z.string().trim().max(120).optional(),
+  pickupAddress: z.string().trim().max(300).optional(),
+});
+
+router.patch("/sellers/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = updateSellerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Dữ liệu cập nhật shop không hợp lệ",
+        errors: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+
+    const sellerId = String(req.params.id);
+    const existing = await prisma.sellerProfile.findUnique({ where: { id: sellerId } });
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Không tìm thấy thông tin shop" });
+      return;
+    }
+
+    const { shopName, bankName, bankAccountNumber, bankAccountName, pickupAddress } = parsed.data;
+    const updated = await prisma.$transaction(async (tx) => {
+      const nextSeller = await tx.sellerProfile.update({
+        where: { id: sellerId },
+        data: {
+          ...(shopName !== undefined ? { shopName } : {}),
+          ...(bankName !== undefined ? { bankName } : {}),
+          ...(bankAccountNumber !== undefined ? { bankAccountNumber } : {}),
+          ...(bankAccountName !== undefined ? { bankAccountName } : {}),
+          ...(pickupAddress !== undefined ? { pickupAddress } : {}),
+        },
+        include: sellerProfileInclude,
+      });
+
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "SELLER_UPDATE",
+        targetType: "SELLER_PROFILE",
+        targetId: sellerId,
+        note: `Updated shop profile ${nextSeller.shopName}`,
+      });
+
+      return nextSeller;
+    });
+
+    res.json({ success: true, message: "Đã cập nhật thông tin shop", data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete("/sellers/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const sellerId = String(req.params.id);
+    const existing = await prisma.sellerProfile.findUnique({
+      where: { id: sellerId },
+      include: { user: { select: { id: true, email: true, role: true } } },
+    });
+
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Không tìm thấy thông tin shop" });
+      return;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.product.updateMany({
+        where: {
+          sellerId: existing.userId,
+          status: { in: ["ACTIVE", "PENDING_REVIEW"] },
+        },
+        data: { status: "HIDDEN" },
+      });
+
+      if (existing.user.role === "SELLER") {
+        await tx.user.update({
+          where: { id: existing.userId },
+          data: { role: "BUYER" },
+        });
+      }
+
+      await tx.sellerProfile.delete({ where: { id: sellerId } });
+
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "SELLER_DELETE",
+        targetType: "SELLER_PROFILE",
+        targetId: sellerId,
+        note: `Deleted shop ${existing.shopName} (${existing.user.email})`,
+      });
+    });
+
+    res.json({ success: true, message: `Đã xoá shop ${existing.shopName}` });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post("/sellers/:id/approve", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const sellerId = String(req.params.id);
