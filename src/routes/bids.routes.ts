@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
+import { MIN_REPUTATION_TO_BUY } from "../lib/reputation";
 
 const router = Router();
 
@@ -39,7 +40,18 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
 
     const { auctionId, amount } = parsed.data;
 
-    const auction = await prisma.auction.findUnique({ where: { id: auctionId } });
+    const [bidder, auction] = await Promise.all([
+      prisma.user.findUnique({ where: { id: req.user!.userId }, select: { reputation: true } }),
+      prisma.auction.findUnique({ where: { id: auctionId } }),
+    ]);
+    if (!bidder) { res.status(401).json({ success: false, message: "Tài khoản không hợp lệ" }); return; }
+    if (bidder.reputation < MIN_REPUTATION_TO_BUY) {
+      res.status(403).json({
+        success: false,
+        message: `Cần từ ${MIN_REPUTATION_TO_BUY} điểm uy tín để tham gia đặt giá đấu giá`,
+      });
+      return;
+    }
     if (!auction) { res.status(404).json({ success: false, message: "Phiên đấu giá không tìm thấy" }); return; }
     if (auction.status !== "LIVE") { res.status(400).json({ success: false, message: "Phiên đấu giá không đang diễn ra" }); return; }
     if (auction.sellerId === req.user!.userId) { res.status(400).json({ success: false, message: "Không thể bid phiên đấu giá của chính mình" }); return; }

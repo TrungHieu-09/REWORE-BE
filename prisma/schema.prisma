@@ -166,7 +166,7 @@ model User {
   isBanned     Boolean   @default(false)
   bannedReason String?
   bannedAt     DateTime?
-  reputation   Float     @default(80)
+  reputation   Float     @default(100)
   totalSales   Int       @default(0)
   totalBids    Int       @default(0)
   isVerified   Boolean   @default(false)

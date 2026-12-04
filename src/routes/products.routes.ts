@@ -12,6 +12,7 @@ import {
   startOfCurrentMonth,
 } from "../lib/auction-eligibility";
 import { releaseExpiredHolds } from "../lib/product-hold";
+import { MIN_REPUTATION_TO_SELL } from "../lib/reputation";
 import { getSellerAccessContext } from "../lib/seller-staff";
 
 const router = Router();
@@ -334,6 +335,20 @@ router.post("/", authenticate, uploadProductImages, async (req: Request, res: Re
     const parsed = createProductSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors }); return;
+    }
+
+    if (!sellerAccess.isAdmin) {
+      const sellerUser = await prisma.user.findUnique({
+        where: { id: sellerAccess.sellerId },
+        select: { reputation: true },
+      });
+      if ((sellerUser?.reputation ?? 0) < MIN_REPUTATION_TO_SELL) {
+        res.status(403).json({
+          success: false,
+          message: `Shop cần từ ${MIN_REPUTATION_TO_SELL} điểm uy tín trở lên mới được đăng bán sản phẩm`,
+        });
+        return;
+      }
     }
 
     if (!sellerAccess.isAdmin && !isPremiumSellerSubscriptionActive(sellerAccess.sellerProfile ?? null)) {

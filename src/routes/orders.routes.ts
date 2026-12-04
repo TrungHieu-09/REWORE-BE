@@ -8,7 +8,12 @@ import { getSellerAccessContext } from "../lib/seller-staff";
 import { PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
 import { calculateOrderFees } from "../lib/order-fees";
 import { HOLD_PURCHASE_BONUS, releaseExpiredHolds } from "../lib/product-hold";
-import { adjustUserReputation } from "../lib/reputation";
+import {
+  MIN_REPUTATION_TO_BUY,
+  REPUTATION_RULES,
+  SHIP_DEADLINE_DAYS,
+  adjustUserReputation,
+} from "../lib/reputation";
 
 const router = Router();
 
@@ -186,6 +191,34 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
     if (product.sellerId === req.user!.userId) {
       res.status(400).json({ success: false, message: "Không thể mua sản phẩm của chính bạn" });
       return;
+    }
+
+    const buyer = await prisma.user.findUnique({
+      where: { id: req.user!.userId },
+      select: { reputation: true },
+    });
+    if (!buyer || buyer.reputation <= 0) {
+      res.status(403).json({
+        success: false,
+        message: "Tài khoản đang bị hạn chế do điểm uy tín về 0",
+      });
+      return;
+    }
+    if (buyer.reputation < MIN_REPUTATION_TO_BUY) {
+      const pendingUnpaid = await prisma.order.count({
+        where: {
+          buyerId: req.user!.userId,
+          status: "PENDING",
+          paymentStatus: "UNPAID",
+        },
+      });
+      if (pendingUnpaid >= 1) {
+        res.status(409).json({
+          success: false,
+          message: `Điểm uy tín dưới ${MIN_REPUTATION_TO_BUY}: chỉ được có tối đa 1 đơn chờ thanh toán cùng lúc`,
+        });
+        return;
+      }
     }
 
     const activeUserHold =
@@ -453,31 +486,82 @@ router.patch("/:id/status", authenticate, async (req: Request, res: Response, ne
             .join("\n")
         : undefined;
 
-    const updated = await prisma.order.update({
-      where: { id: orderId },
-      data: {
-        status,
-        ...timeFields,
-        ...(cancelNote !== undefined ? { note: cancelNote } : {}),
-      },
-      include: orderInclude,
-    });
-
-    // Khi buyer xác nhận đã nhận hàng hoặc hoàn tất đơn → tăng totalSales cho seller.
-    if ((status === "DELIVERED" || status === "COMPLETED") && order.status !== "DELIVERED" && order.status !== "COMPLETED") {
-      await prisma.user.update({ where: { id: order.sellerId }, data: { totalSales: { increment: 1 } } });
-      // Cập nhật product status sang SOLD
-      if (order.productId) {
-        await prisma.product.update({ where: { id: order.productId }, data: { status: "SOLD", availabilityStatus: "sold" } });
-      }
-    }
-
-    if (status === "CANCELLED" && order.productId) {
-      await prisma.product.update({
-        where: { id: order.productId },
-        data: { status: "ACTIVE", availabilityStatus: "available" },
+    const updated = await prisma.$transaction(async (tx) => {
+      const nextOrder = await tx.order.update({
+        where: { id: orderId },
+        data: {
+          status,
+          ...timeFields,
+          ...(cancelNote !== undefined ? { note: cancelNote } : {}),
+        },
+        include: orderInclude,
       });
-    }
+
+      if ((status === "DELIVERED" || status === "COMPLETED") && order.status !== "DELIVERED" && order.status !== "COMPLETED") {
+        await tx.user.update({ where: { id: order.sellerId }, data: { totalSales: { increment: 1 } } });
+        if (order.productId) {
+          await tx.product.update({ where: { id: order.productId }, data: { status: "SOLD", availabilityStatus: "sold" } });
+        }
+      }
+
+      if (status === "COMPLETED" && order.status !== "COMPLETED") {
+        await adjustUserReputation(tx, {
+          userId: order.buyerId,
+          delta: REPUTATION_RULES.COMPLETED_ORDER,
+          reason: "COMPLETED_ORDER",
+          orderId,
+          note: "Hoàn tất đơn hàng",
+        });
+        await adjustUserReputation(tx, {
+          userId: order.sellerId,
+          delta: REPUTATION_RULES.COMPLETED_ORDER,
+          reason: "COMPLETED_ORDER",
+          orderId,
+          note: "Hoàn tất đơn bán hàng",
+        });
+      }
+
+      if (status === "SHIPPED" && order.status !== "SHIPPED" && order.paidAt) {
+        const shipElapsedMs = now.getTime() - order.paidAt.getTime();
+        if (shipElapsedMs > SHIP_DEADLINE_DAYS * 24 * 60 * 60 * 1000) {
+          await adjustUserReputation(tx, {
+            userId: order.sellerId,
+            delta: REPUTATION_RULES.LATE_SHIPMENT,
+            reason: "LATE_SHIPMENT",
+            orderId,
+            note: `Giao hàng trễ quá ${SHIP_DEADLINE_DAYS} ngày`,
+          });
+        }
+      }
+
+      if (status === "CANCELLED" && order.status !== "CANCELLED") {
+        if (order.productId) {
+          await tx.product.update({
+            where: { id: order.productId },
+            data: { status: "ACTIVE", availabilityStatus: "available" },
+          });
+        }
+        if (order.paymentStatus === "PAID" && isSeller && !isBuyer) {
+          await adjustUserReputation(tx, {
+            userId: order.sellerId,
+            delta: REPUTATION_RULES.SELLER_CANCEL_PAID,
+            reason: "SELLER_CANCEL_PAID",
+            orderId,
+            note: "Người bán huỷ đơn đã thanh toán",
+          });
+        } else if (order.paymentStatus === "UNPAID" && isBuyer) {
+          await adjustUserReputation(tx, {
+            userId: order.buyerId,
+            delta: REPUTATION_RULES.CANCELLED_UNPAID,
+            reason: "CANCELLED_UNPAID",
+            orderId,
+            note: "Huỷ đơn chưa thanh toán",
+          });
+        }
+      }
+
+      return nextOrder;
+    });
 
     res.json({ success: true, message: "Cập nhật trạng thái thành công", data: updated });
   } catch (err) { next(err); }

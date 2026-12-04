@@ -12,6 +12,12 @@ import {
   isPremiumSellerSubscriptionActive,
 } from "../lib/auction-eligibility";
 import { appendSellerStaffAccess } from "../lib/seller-staff";
+import {
+  INITIAL_REPUTATION,
+  MIN_REPUTATION_TO_BUY,
+  MIN_REPUTATION_TO_SELL,
+  REPUTATION_RULES,
+} from "../lib/reputation";
 
 const router = Router();
 const JWT_SECRET = process.env.JWT_SECRET || "rewore_secret_key_change_in_prod";
@@ -268,7 +274,7 @@ router.post("/register", async (req: Request, res: Response, next: NextFunction)
     const hashedPassword = await bcrypt.hash(password, 12);
 
     const user = await prisma.user.create({
-      data: { email, password: hashedPassword, name, isVerified: false, reputation: 80 },
+      data: { email, password: hashedPassword, name, isVerified: false, reputation: INITIAL_REPUTATION },
       select: { id: true, email: true, name: true },
     });
 
@@ -598,18 +604,11 @@ router.get("/reputation", authenticate, async (req: Request, res: Response, next
     res.json({
       success: true,
       data: {
-        score: user?.reputation ?? 80,
-        minToSell: 60,
-        minToBuy: 50,
+        score: user?.reputation ?? INITIAL_REPUTATION,
+        minToSell: MIN_REPUTATION_TO_SELL,
+        minToBuy: MIN_REPUTATION_TO_BUY,
         newSellerListingLimit: FREE_MONTHLY_PRODUCT_LIMIT,
-        rules: {
-          COMPLETED_ORDER: 5,
-          PAID_ON_TIME: 2,
-          CANCELLED_UNPAID: -10,
-          LATE_SHIPMENT: -5,
-          HOLD_EXPIRED: -5,
-          HOLD_CONVERTED: 5,
-        },
+        rules: REPUTATION_RULES,
         events,
       },
     });

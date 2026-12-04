@@ -26,6 +26,17 @@ import { sendSellerReviewResultEmail } from "../lib/email";
 import { prisma } from "../lib/prisma";
 import { activateSubscriptionRequest, PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
 import { createSupabaseSignedUrl } from "../lib/supabase-storage";
+import {
+  INITIAL_REPUTATION,
+  MAX_REPUTATION,
+  MIN_REPUTATION_TO_BUY,
+  MIN_REPUTATION_TO_SELL,
+  REPUTATION_RULES,
+  SHIP_DEADLINE_DAYS,
+  UNPAID_ORDER_HOURS,
+  adjustUserReputation,
+  syncAllUsersReputation,
+} from "../lib/reputation";
 
 const router = Router();
 
@@ -1143,16 +1154,29 @@ router.patch("/orders/:id/confirm-payment", async (req: Request, res: Response, 
       return;
     }
 
+    const now = new Date();
+    const paidOnTime = now.getTime() - existing.createdAt.getTime() <= UNPAID_ORDER_HOURS * 3600 * 1000;
+
     const order = await prisma.$transaction(async (tx) => {
       const updated = await tx.order.update({
         where: { id: orderId },
         data: {
           paymentStatus: "PAID",
-          paidAt: new Date(),
+          paidAt: now,
           status: existing.status === "PENDING" ? "CONFIRMED" : existing.status,
         },
         include: orderInclude,
       });
+
+      if (paidOnTime) {
+        await adjustUserReputation(tx, {
+          userId: existing.buyerId,
+          delta: REPUTATION_RULES.PAID_ON_TIME,
+          reason: "PAID_ON_TIME",
+          orderId,
+          note: "Thanh toán đơn hàng đúng hạn",
+        });
+      }
 
       await createAdminActionLog(tx, {
         adminId: req.user!.userId,
@@ -1395,7 +1419,7 @@ router.post("/users", async (req: Request, res: Response, next: NextFunction) =>
           address: address || null,
           role,
           isVerified: true,
-          reputation: 80,
+          reputation: INITIAL_REPUTATION,
         },
         select: { id: true, email: true, name: true, avatar: true, role: true, reputation: true, isVerified: true, createdAt: true },
       });
@@ -1567,15 +1591,38 @@ router.post("/users/:id/reputation", async (req: Request, res: Response, next: N
       return;
     }
 
-    const nextRep = Math.max(0, Math.min(100, user.reputation + delta));
+    const nextRep = Math.max(0, Math.min(MAX_REPUTATION, Math.round(user.reputation + delta)));
     const [updated] = await prisma.$transaction([
-      prisma.user.update({ where: { id: userId }, data: { reputation: nextRep } }),
+      prisma.user.update({
+        where: { id: userId },
+        data: {
+          reputation: nextRep,
+          ...(nextRep <= 0 && {
+            isBanned: true,
+            bannedReason: "Tài khoản bị khoá do điểm uy tín về 0",
+            bannedAt: new Date(),
+          }),
+        },
+      }),
       prisma.reputationEvent.create({
         data: { userId, delta: Math.round(delta), reason: `ADMIN:${reason.slice(0, 60)}`, note: reason },
       }),
     ]);
 
     res.json({ success: true, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/reputation/sync", async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = await prisma.$transaction((tx) => syncAllUsersReputation(tx));
+    res.json({
+      success: true,
+      message: `Đã đồng bộ điểm uy tín (${result.updated}/${result.total} tài khoản cập nhật theo mốc khởi tạo ${INITIAL_REPUTATION})`,
+      data: result,
+    });
   } catch (err) {
     next(err);
   }
@@ -1659,15 +1706,15 @@ router.get("/settings", async (_req: Request, res: Response, next: NextFunction)
         },
         reputation: {
           config: {
-            initial: 80,
-            max: 100,
-            minToSell: 60,
-            minToBuy: 50,
+            initial: INITIAL_REPUTATION,
+            max: MAX_REPUTATION,
+            minToSell: MIN_REPUTATION_TO_SELL,
+            minToBuy: MIN_REPUTATION_TO_BUY,
             newSellerListingLimit: FREE_MONTHLY_PRODUCT_LIMIT,
-            unpaidOrderHours: 24,
-            shipDeadlineDays: 3,
+            unpaidOrderHours: UNPAID_ORDER_HOURS,
+            shipDeadlineDays: SHIP_DEADLINE_DAYS,
           },
-          rules: { COMPLETED_ORDER: 5, PAID_ON_TIME: 2, CANCELLED_UNPAID: -10, LATE_SHIPMENT: -5, HOLD_EXPIRED: -5, HOLD_CONVERTED: 5 },
+          rules: REPUTATION_RULES,
         },
         holds: {
           durationMinutes: HOLD_DURATION_MINUTES,
