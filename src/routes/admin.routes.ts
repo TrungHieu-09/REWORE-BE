@@ -1249,26 +1249,40 @@ router.post("/orders/:id/refund", async (req: Request, res: Response, next: Next
 
 router.get("/stats/overview", async (_req: Request, res: Response, next: NextFunction) => {
   try {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+
+    const paidValidWhere: Prisma.OrderWhereInput = {
+      paymentStatus: "PAID",
+      status: { notIn: ["CANCELLED", "REFUNDED"] },
+    };
+
     const [
       totalUsers,
+      totalUsersAll,
       totalSellersApproved,
+      totalSellersAll,
       totalProducts,
       totalOrders,
+      todayOrders,
       gmv,
       pendingSellersCount,
       openReportsCount,
     ] = await Promise.all([
+      prisma.user.count({ where: { isBanned: false } }),
       prisma.user.count(),
+      prisma.sellerProfile.count({ where: { status: "APPROVED", user: { isBanned: false } } }),
       prisma.sellerProfile.count({ where: { status: "APPROVED" } }),
       prisma.product.count({ where: { status: { not: "REMOVED" } } }),
       prisma.order.count(),
-      prisma.order.aggregate({ where: { paymentStatus: "PAID" }, _sum: { totalPrice: true } }),
+      prisma.order.count({ where: { createdAt: { gte: todayStart } } }),
+      prisma.order.aggregate({ where: paidValidWhere, _sum: { totalPrice: true } }),
       prisma.sellerProfile.count({ where: { status: "PENDING" } }),
       prisma.report.count({ where: { status: "OPEN" } }),
     ]);
 
     const paidOrders = await prisma.order.findMany({
-      where: { paymentStatus: "PAID" },
+      where: paidValidWhere,
       select: { totalPrice: true, platformFeeAmount: true, sellerPayoutAmount: true, payoutPaidAt: true },
     });
     const feeRate = Number(process.env.PLATFORM_FEE_PERCENT || 5);
@@ -1285,9 +1299,13 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
       success: true,
       data: {
         total_users: totalUsers,
+        total_users_all: totalUsersAll,
         total_sellers_approved: totalSellersApproved,
+        total_sellers_all: totalSellersAll,
         total_products: totalProducts,
         total_orders: totalOrders,
+        today_orders: todayOrders,
+        paid_orders_count: paidOrders.length,
         gmv_total: gmv._sum.totalPrice || 0,
         pending_sellers_count: pendingSellersCount,
         open_reports_count: openReportsCount,
@@ -1312,7 +1330,7 @@ router.get("/stats/growth", async (req: Request, res: Response, next: NextFuncti
       prisma.user.findMany({ where: { createdAt: { gte: from } }, select: { createdAt: true } }),
       prisma.order.findMany({
         where: { createdAt: { gte: from } },
-        select: { createdAt: true, totalPrice: true, paymentStatus: true },
+        select: { createdAt: true, totalPrice: true, paymentStatus: true, status: true },
       }),
     ]);
 
@@ -1335,7 +1353,9 @@ router.get("/stats/growth", async (req: Request, res: Response, next: NextFuncti
       const bucket = buckets.get(key);
       if (!bucket) continue;
       bucket.orders_new += 1;
-      if (order.paymentStatus === "PAID") bucket.gmv += order.totalPrice;
+      if (order.paymentStatus === "PAID" && order.status !== "CANCELLED" && order.status !== "REFUNDED") {
+        bucket.gmv += order.totalPrice;
+      }
     }
 
     res.json({ success: true, range, data: Array.from(buckets.values()) });
@@ -1349,7 +1369,7 @@ router.get("/stats/top-sellers", async (req: Request, res: Response, next: NextF
     const limit = Math.min(50, Math.max(1, parseInt(String(req.query.limit || 10))));
     const grouped = await prisma.order.groupBy({
       by: ["sellerId"],
-      where: { paymentStatus: "PAID" },
+      where: { paymentStatus: "PAID", status: { notIn: ["CANCELLED", "REFUNDED"] } },
       _sum: { totalPrice: true },
       _count: { _all: true },
       orderBy: { _sum: { totalPrice: "desc" } },

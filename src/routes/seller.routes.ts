@@ -528,7 +528,7 @@ router.get("/overview", async (req: Request, res: Response, next: NextFunction) 
     const cancelledOrders = orders.filter((o) => o.status === "CANCELLED").length;
 
     const paidRevenue = orders
-      .filter((o) => o.paymentStatus === "PAID")
+      .filter((o) => o.paymentStatus === "PAID" && o.status !== "CANCELLED" && o.status !== "REFUNDED")
       .reduce((sum, o) => sum + Number(o.totalPrice || 0), 0);
     const netPayoutEligible = orders
       .filter(
@@ -1431,7 +1431,7 @@ router.get("/stats", async (req: Request, res: Response, next: NextFunction) => 
 
     for (const o of orders) {
       ordersByStatus[o.status] = (ordersByStatus[o.status] || 0) + 1;
-      if (o.paymentStatus === "PAID") {
+      if (o.paymentStatus === "PAID" && o.status !== "CANCELLED" && o.status !== "REFUNDED") {
         const fee = o.platformFeeAmount ?? Math.round((o.totalPrice * PLATFORM_FEE_RATE) / 100);
         const net = o.sellerPayoutAmount ?? o.totalPrice - fee;
         totalRevenue += o.totalPrice;
