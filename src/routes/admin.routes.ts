@@ -630,6 +630,37 @@ router.post("/subscription-requests/:id/reject", async (req: Request, res: Respo
   }
 });
 
+const adminUserSelect = {
+  id: true,
+  email: true,
+  name: true,
+  avatar: true,
+  phone: true,
+  address: true,
+  role: true,
+  reputation: true,
+  totalSales: true,
+  totalBids: true,
+  isVerified: true,
+  isBanned: true,
+  bannedReason: true,
+  bannedAt: true,
+  sellerProfile: {
+    select: {
+      id: true,
+      shopName: true,
+      status: true,
+      subscriptionPlan: true,
+      subscriptionExpiresAt: true,
+      pickupAddress: true,
+      bankName: true,
+      bankAccountName: true,
+      createdAt: true,
+    },
+  },
+  createdAt: true,
+} satisfies Prisma.UserSelect;
+
 router.get("/users", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const listQuery = getListQuery(req, res, ["createdAt", "email", "name", "role"]);
@@ -652,36 +683,7 @@ router.get("/users", async (req: Request, res: Response, next: NextFunction) => 
     const [data, total] = await Promise.all([
       prisma.user.findMany({
         where,
-        select: {
-          id: true,
-          email: true,
-          name: true,
-          avatar: true,
-          phone: true,
-          address: true,
-          role: true,
-          reputation: true,
-          totalSales: true,
-          totalBids: true,
-          isVerified: true,
-          isBanned: true,
-          bannedReason: true,
-          bannedAt: true,
-          sellerProfile: {
-            select: {
-              id: true,
-              shopName: true,
-              status: true,
-              subscriptionPlan: true,
-              subscriptionExpiresAt: true,
-              pickupAddress: true,
-              bankName: true,
-              bankAccountName: true,
-              createdAt: true,
-            },
-          },
-          createdAt: true,
-        },
+        select: adminUserSelect,
         skip: (page - 1) * limit,
         take: limit,
         orderBy: orderBy(sortBy, sortOrder) as Prisma.UserOrderByWithRelationInput,
@@ -1404,13 +1406,13 @@ router.get("/stats/top-sellers", async (req: Request, res: Response, next: NextF
 // ─── Extra Admin Management Routes (Users, Role, Reputation, Payout, Settings) ──
 
 const createUserSchema = z.object({
-  email: z.string().email(),
-  name: z.string().min(2),
-  password: z.string().min(6),
-  phone: z.string().optional(),
-  address: z.string().optional(),
+  email: z.string().trim().email("Email không hợp lệ"),
+  name: z.string().trim().min(2, "Họ tên tối thiểu 2 ký tự"),
+  password: z.string().min(6, "Mật khẩu tối thiểu 6 ký tự"),
+  phone: z.string().trim().optional(),
+  address: z.string().trim().optional(),
   role: z.enum(["BUYER", "SELLER"]).default("BUYER"),
-  shopName: z.string().optional(),
+  shopName: z.string().trim().optional(),
 });
 
 router.post("/users", async (req: Request, res: Response, next: NextFunction) => {
@@ -1441,7 +1443,7 @@ router.post("/users", async (req: Request, res: Response, next: NextFunction) =>
           isVerified: true,
           reputation: INITIAL_REPUTATION,
         },
-        select: { id: true, email: true, name: true, avatar: true, role: true, reputation: true, isVerified: true, createdAt: true },
+        select: { id: true },
       });
       if (role === "SELLER") {
         await tx.sellerProfile.create({
@@ -1460,11 +1462,160 @@ router.post("/users", async (req: Request, res: Response, next: NextFunction) =>
           },
         });
       }
-      return user;
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "USER_CREATE",
+        targetType: "USER",
+        targetId: user.id,
+        note: `Created ${role} ${normalizedEmail}`,
+      });
+      return tx.user.findUniqueOrThrow({ where: { id: user.id }, select: adminUserSelect });
     });
 
     res.status(201).json({ success: true, message: "Đã tạo người dùng mới", data: created });
   } catch (err) {
+    next(err);
+  }
+});
+
+const updateUserSchema = z.object({
+  name: z.string().trim().min(2, "Họ tên tối thiểu 2 ký tự").optional(),
+  email: z.string().trim().email("Email không hợp lệ").optional(),
+  phone: z.string().trim().max(30, "Số điện thoại tối đa 30 ký tự").optional(),
+  address: z.string().trim().max(300, "Địa chỉ tối đa 300 ký tự").optional(),
+  password: z.union([z.literal(""), z.string().min(6, "Mật khẩu mới tối thiểu 6 ký tự")]).optional(),
+});
+
+router.patch("/users/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = String(req.params.id);
+    const parsed = updateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Dữ liệu cập nhật tài khoản không hợp lệ",
+        errors: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+
+    const existing = await prisma.user.findUnique({ where: { id: userId } });
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Không tìm thấy người dùng" });
+      return;
+    }
+
+    const { name, email, phone, address, password } = parsed.data;
+    const normalizedEmail = email ? email.toLowerCase() : undefined;
+    if (normalizedEmail && normalizedEmail !== existing.email) {
+      const conflict = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+      if (conflict) {
+        res.status(409).json({ success: false, message: "Email đã được sử dụng bởi tài khoản khác" });
+        return;
+      }
+    }
+
+    const passwordHash = password && password.length > 0 ? await bcrypt.hash(password, 12) : undefined;
+    const updated = await prisma.$transaction(async (tx) => {
+      const nextUser = await tx.user.update({
+        where: { id: userId },
+        data: {
+          ...(name !== undefined ? { name } : {}),
+          ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
+          ...(phone !== undefined ? { phone: phone || null } : {}),
+          ...(address !== undefined ? { address: address || null } : {}),
+          ...(passwordHash !== undefined ? { password: passwordHash } : {}),
+        },
+        select: adminUserSelect,
+      });
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "USER_UPDATE",
+        targetType: "USER",
+        targetId: userId,
+        note: `Updated profile${passwordHash ? " & password" : ""} for ${nextUser.email}`,
+      });
+      return nextUser;
+    });
+
+    res.json({ success: true, message: "Đã cập nhật thông tin thành viên", data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete("/users/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = String(req.params.id);
+    if (userId === req.user!.userId) {
+      res.status(400).json({ success: false, message: "Không thể tự xoá tài khoản đang đăng nhập" });
+      return;
+    }
+
+    const target = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, role: true },
+    });
+    if (!target) {
+      res.status(404).json({ success: false, message: "Không tìm thấy người dùng" });
+      return;
+    }
+    if (target.role === "ADMIN") {
+      res.status(403).json({ success: false, message: "Không thể xoá tài khoản Admin" });
+      return;
+    }
+
+    const [ordersAsBuyer, ordersAsSeller, productOrders, auctions, payoutsReceived, adminLogs, statusActors, payoutsPaid] =
+      await Promise.all([
+        prisma.order.count({ where: { buyerId: userId } }),
+        prisma.order.count({ where: { sellerId: userId } }),
+        prisma.order.count({ where: { product: { sellerId: userId } } }),
+        prisma.auction.count({ where: { sellerId: userId } }),
+        prisma.payout.count({ where: { sellerId: userId } }),
+        prisma.adminActionLog.count({ where: { adminId: userId } }),
+        prisma.sellerStatusHistory.count({ where: { actorId: userId } }),
+        prisma.payout.count({ where: { paidBy: userId } }),
+      ]);
+
+    if (ordersAsBuyer + ordersAsSeller + productOrders + auctions + payoutsReceived > 0) {
+      res.status(409).json({
+        success: false,
+        message: "Không thể xoá thành viên đã phát sinh đơn hàng, đấu giá hoặc thanh toán. Hãy dùng chức năng Khoá tài khoản để bảo toàn dữ liệu.",
+      });
+      return;
+    }
+
+    if (adminLogs + statusActors + payoutsPaid > 0) {
+      res.status(409).json({
+        success: false,
+        message: "Không thể xoá tài khoản có lịch sử thao tác quản trị. Hãy dùng chức năng Khoá tài khoản.",
+      });
+      return;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.sellerProfile.updateMany({ where: { reviewedBy: userId }, data: { reviewedBy: null } });
+      await tx.sellerSubscriptionRequest.updateMany({ where: { reviewedBy: userId }, data: { reviewedBy: null } });
+      await tx.report.updateMany({ where: { resolvedBy: userId }, data: { resolvedBy: null } });
+      await tx.user.delete({ where: { id: userId } });
+      await createAdminActionLog(tx, {
+        adminId: req.user!.userId,
+        actionType: "USER_DELETE",
+        targetType: "USER",
+        targetId: userId,
+        note: `Deleted ${target.email}`,
+      });
+    });
+
+    res.json({ success: true, message: `Đã xoá thành viên ${target.email}` });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2003") {
+      res.status(409).json({
+        success: false,
+        message: "Tài khoản còn dữ liệu giao dịch liên kết nên không thể xoá vĩnh viễn. Hãy dùng Khoá tài khoản.",
+      });
+      return;
+    }
     next(err);
   }
 });
