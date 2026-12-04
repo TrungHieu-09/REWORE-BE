@@ -4,6 +4,7 @@ import { Prisma } from ".prisma/client";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { formatProductSeller, publicSellerSelect } from "../lib/public-seller";
+import { releaseExpiredHolds } from "../lib/product-hold";
 
 const router = Router();
 
@@ -20,15 +21,23 @@ const cartInclude = {
   },
 };
 
-const getCartAvailability = (product: {
-  status: string;
-  availabilityStatus: string;
-}) => {
+const getCartAvailability = (
+  product: {
+    status: string;
+    availabilityStatus: string;
+  },
+  heldByCurrentUser = false
+) => {
   if (product.status === "SOLD" || product.availabilityStatus === "sold") {
     return { isAvailable: false, unavailableReason: "SOLD" };
   }
   if (product.status !== "ACTIVE") {
     return { isAvailable: false, unavailableReason: product.status };
+  }
+  if (product.availabilityStatus === "held") {
+    return heldByCurrentUser
+      ? { isAvailable: true, unavailableReason: null }
+      : { isAvailable: false, unavailableReason: "held" };
   }
   if (product.availabilityStatus !== "available") {
     return { isAvailable: false, unavailableReason: product.availabilityStatus };
@@ -41,8 +50,8 @@ const formatCartItem = <T extends {
     status: string;
     availabilityStatus: string;
   };
-}>(item: T) => {
-  const availability = getCartAvailability(item.product);
+}>(item: T, heldByCurrentUser = false) => {
+  const availability = getCartAvailability(item.product, heldByCurrentUser);
   return {
     ...item,
     ...availability,
@@ -54,6 +63,7 @@ router.use(authenticate);
 
 router.get("/", async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await releaseExpiredHolds();
     const page = Math.max(1, parseInt(String(req.query.page || 1)));
     const limit = Math.min(50, parseInt(String(req.query.limit || 20)));
 
@@ -69,9 +79,23 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
       prisma.cartItem.count({ where }),
     ]);
 
+    const heldIds = data.filter((i) => i.product.availabilityStatus === "held").map((i) => i.productId);
+    const userHolds = heldIds.length
+      ? await prisma.productHold.findMany({
+          where: {
+            productId: { in: heldIds },
+            userId: req.user!.userId,
+            status: "ACTIVE",
+            expiresAt: { gt: new Date() },
+          },
+          select: { productId: true },
+        })
+      : [];
+    const heldByMeSet = new Set(userHolds.map((h) => h.productId));
+
     res.json({
       success: true,
-      data: data.map(formatCartItem),
+      data: data.map((item) => formatCartItem(item, heldByMeSet.has(item.productId))),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (err) {
@@ -86,6 +110,8 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
       res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors });
       return;
     }
+
+    await releaseExpiredHolds(parsed.data.productId);
 
     const product = await prisma.product.findUnique({
       where: { id: parsed.data.productId },
@@ -156,14 +182,26 @@ router.delete("/:productId", async (req: Request, res: Response, next: NextFunct
 router.get("/check/:productId", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const productId = String(req.params.productId);
-    const item = await prisma.cartItem.findUnique({
-      where: { userId_productId: { userId: req.user!.userId, productId } },
-      include: cartInclude,
-    });
+    await releaseExpiredHolds(productId);
+    const [item, userHold] = await Promise.all([
+      prisma.cartItem.findUnique({
+        where: { userId_productId: { userId: req.user!.userId, productId } },
+        include: cartInclude,
+      }),
+      prisma.productHold.findFirst({
+        where: {
+          productId,
+          userId: req.user!.userId,
+          status: "ACTIVE",
+          expiresAt: { gt: new Date() },
+        },
+        select: { id: true },
+      }),
+    ]);
     res.json({
       success: true,
       isInCart: Boolean(item),
-      item: item ? formatCartItem(item) : null,
+      item: item ? formatCartItem(item, Boolean(userHold)) : null,
     });
   } catch (err) {
     next(err);
