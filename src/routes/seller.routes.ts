@@ -21,6 +21,7 @@ import {
   PLATFORM_BANK_ACCOUNT,
   PREMIUM_MONTHLY_PRICE,
   activateSubscriptionRequest,
+  appendAdminSellerMessage,
   buildPremiumPaymentInstruction,
   buildSubscriptionTransferContent,
   extractSubscriptionTransferCode,
@@ -907,22 +908,50 @@ router.post(
         return;
       }
 
+      const customNote = parsed.data.note?.trim();
       const noteText =
-        parsed.data.note?.trim() || "Seller đã báo cáo chuyển khoản, chờ Admin duyệt thủ công.";
+        customNote || "Seller đã báo cáo chuyển khoản, chờ Admin duyệt thủ công.";
+      const memoText = buildSubscriptionTransferContent(
+        existing.paymentReference || existing.id,
+        existing.durationMonths
+      );
+      const amountText = `${Math.round(
+        Number(existing.amount || existing.durationMonths * PREMIUM_MONTHLY_PRICE)
+      ).toLocaleString("vi-VN")} đ`;
+      const reportChatBody = [
+        `[Báo cáo chuyển khoản - Gói Seller Premium ${existing.durationMonths} tháng]`,
+        `Shop: ${sellerProfile.shopName}`,
+        `Số tiền: ${amountText}`,
+        `Nội dung CK: ${memoText}`,
+        ...(customNote ? [`Ghi chú từ shop: ${customNote}`] : []),
+        `Vui lòng Admin kiểm tra và kích hoạt gói Premium cho shop.`,
+      ].join("\n");
 
-      const updated = await prisma.sellerSubscriptionRequest.update({
-        where: { id: existing.id },
-        data: {
-          note: noteText,
-        },
-        include: subscriptionRequestInclude,
+      const { updated, chatInfo } = await prisma.$transaction(async (tx) => {
+        const nextReq = await tx.sellerSubscriptionRequest.update({
+          where: { id: existing.id },
+          data: {
+            note: noteText,
+          },
+          include: subscriptionRequestInclude,
+        });
+
+        const chat = await appendAdminSellerMessage(tx, {
+          sellerUserId: seller!.id,
+          senderId: req.user!.userId,
+          senderRole: "SELLER",
+          body: reportChatBody,
+        });
+
+        return { updated: nextReq, chatInfo: chat };
       });
 
       res.json({
         success: true,
         reported: true,
-        message: "Đã gửi báo cáo chuyển khoản cho Admin. Vui lòng chờ Admin duyệt để kích hoạt gói Premium.",
+        message: "Đã báo cáo chuyển khoản cho Admin và cập nhật vào hộp thư trao đổi với Admin.",
         data: updated,
+        conversationId: chatInfo?.conversationId ?? null,
       });
     } catch (err) {
       next(err);

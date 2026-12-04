@@ -22,12 +22,13 @@ const messageSchema = z.object({
 });
 
 const conversationInclude = {
-  buyer: { select: { id: true, name: true, avatar: true } },
+  buyer: { select: { id: true, name: true, avatar: true, role: true } },
   seller: {
     select: {
       id: true,
       name: true,
       avatar: true,
+      role: true,
       sellerProfile: { select: { shopName: true } },
     },
   },
@@ -46,14 +47,27 @@ const conversationInclude = {
 type ActorContext = {
   userId: string;
   shopSellerId: string | null;
+  isAdmin: boolean;
+  adminIds: string[];
 };
 
-/** Resolve both direct user identity and active shop-staff ownership for inbox visibility. */
+/** Resolve direct identity, active shop-staff ownership, and shared Admin inbox visibility. */
 async function getConversationActorContext(userId: string): Promise<ActorContext> {
-  const staffAccess = await getActiveSellerStaffAccess(userId);
+  const [staffAccess, userRecord] = await Promise.all([
+    getActiveSellerStaffAccess(userId),
+    prisma.user.findUnique({ where: { id: userId }, select: { role: true } }),
+  ]);
+
+  const isAdmin = userRecord?.role === "ADMIN";
+  const adminIds = isAdmin
+    ? (await prisma.user.findMany({ where: { role: "ADMIN" }, select: { id: true } })).map((u) => u.id)
+    : [];
+
   return {
     userId,
     shopSellerId: staffAccess?.sellerId ?? null,
+    isAdmin,
+    adminIds,
   };
 }
 
@@ -63,6 +77,9 @@ function conversationParticipantWhere(ctx: ActorContext) {
       { buyerId: ctx.userId },
       { sellerId: ctx.userId },
       ...(ctx.shopSellerId ? [{ sellerId: ctx.shopSellerId }] : []),
+      ...(ctx.isAdmin && ctx.adminIds.length > 0
+        ? [{ buyerId: { in: ctx.adminIds }, productId: null }]
+        : []),
     ],
   };
 }
@@ -71,13 +88,22 @@ function isSellerSideActor(conv: { sellerId: string }, ctx: ActorContext) {
   return conv.sellerId === ctx.userId || Boolean(ctx.shopSellerId && conv.sellerId === ctx.shopSellerId);
 }
 
+function isBuyerSideActor(
+  conv: { buyerId: string; productId: string | null },
+  ctx: ActorContext
+) {
+  if (conv.buyerId === ctx.userId) return true;
+  return ctx.isAdmin && conv.productId === null && ctx.adminIds.includes(conv.buyerId);
+}
+
 function formatPartnerForRole(
   conv: {
-    buyer: { id: string; name: string; avatar: string | null };
+    buyer: { id: string; name: string; avatar: string | null; role?: string };
     seller: {
       id: string;
       name: string;
       avatar: string | null;
+      role?: string;
       sellerProfile?: { shopName: string } | null;
     };
   },
@@ -88,8 +114,14 @@ function formatPartnerForRole(
         id: conv.seller.id,
         name: conv.seller.sellerProfile?.shopName || conv.seller.name,
         avatar: conv.seller.avatar,
+        role: conv.seller.role,
       }
-    : conv.buyer;
+    : {
+        id: conv.buyer.id,
+        name: conv.buyer.role === "ADMIN" ? "Admin REWORE" : conv.buyer.name,
+        avatar: conv.buyer.avatar,
+        role: conv.buyer.role,
+      };
 }
 
 async function resolveSellerUserByIdOrProfile(rawSellerId: string) {
@@ -256,7 +288,7 @@ router.get("/unread-count", async (req: Request, res: Response, next: NextFuncti
         messages: {
           orderBy: { createdAt: "desc" },
           take: 1,
-          select: { senderId: true, createdAt: true },
+          select: { senderId: true, createdAt: true, sender: { select: { role: true } } },
         },
       },
     });
@@ -265,8 +297,10 @@ router.get("/unread-count", async (req: Request, res: Response, next: NextFuncti
     for (const c of convs) {
       const last = c.messages[0];
       if (!last) continue;
-      const isBuyer = c.buyerId === ctx.userId;
-      const fromOtherSide = isBuyer ? last.senderId !== c.buyerId : last.senderId === c.buyerId;
+      const isBuyer = isBuyerSideActor(c, ctx);
+      const isAdminSender = c.productId === null && last.sender.role === "ADMIN";
+      const fromBuyerSide = last.senderId === c.buyerId || isAdminSender;
+      const fromOtherSide = isBuyer ? !fromBuyerSide : fromBuyerSide;
       if (!fromOtherSide) continue;
       const myRead = isBuyer ? c.buyerReadAt : c.sellerReadAt;
       if (last.createdAt > myRead) unread += 1;
@@ -288,22 +322,21 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
         messages: {
           orderBy: { createdAt: "desc" },
           take: 1,
-          select: { body: true, createdAt: true, senderId: true },
+          select: { body: true, createdAt: true, senderId: true, sender: { select: { role: true } } },
         },
       },
       orderBy: { lastMessageAt: "desc" },
     });
 
     const data = convs.map((c) => {
-      const isBuyer = c.buyerId === ctx.userId;
+      const isBuyer = isBuyerSideActor(c, ctx);
       const other = formatPartnerForRole(c, isBuyer);
       const last = c.messages[0] || null;
       const myRead = isBuyer ? c.buyerReadAt : c.sellerReadAt;
-      const fromOtherSide = last
-        ? isBuyer
-          ? last.senderId !== c.buyerId
-          : last.senderId === c.buyerId
+      const fromBuyerSide = last
+        ? last.senderId === c.buyerId || (c.productId === null && last.sender.role === "ADMIN")
         : false;
+      const fromOtherSide = last ? (isBuyer ? !fromBuyerSide : fromBuyerSide) : false;
       const unread = fromOtherSide && last && last.createdAt > myRead ? 1 : 0;
 
       return {
@@ -313,8 +346,10 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
         product: c.product,
         lastMessage: last
           ? {
-              ...last,
-              senderType: last.senderId === c.buyerId ? ("buyer" as const) : ("seller" as const),
+              body: last.body,
+              createdAt: last.createdAt,
+              senderId: last.senderId,
+              senderType: fromBuyerSide ? ("buyer" as const) : ("seller" as const),
             }
           : null,
         lastMessageAt: c.lastMessageAt,
@@ -344,7 +379,7 @@ router.get("/:id/messages", async (req: Request, res: Response, next: NextFuncti
       return;
     }
 
-    const isBuyer = conv.buyerId === ctx.userId;
+    const isBuyer = isBuyerSideActor(conv, ctx);
     const isSeller = !isBuyer && isSellerSideActor(conv, ctx);
     if (!isBuyer && !isSeller) {
       res.status(403).json({ success: false, message: "Không có quyền truy cập hội thoại" });
@@ -361,13 +396,19 @@ router.get("/:id/messages", async (req: Request, res: Response, next: NextFuncti
         conversationId: id,
         ...(after && !Number.isNaN(after.getTime()) ? { createdAt: { gt: after } } : {}),
       },
-      select: { id: true, senderId: true, body: true, createdAt: true },
+      select: { id: true, senderId: true, body: true, createdAt: true, sender: { select: { role: true } } },
       orderBy: { createdAt: "asc" },
     });
 
     const messages = rawMessages.map((m) => ({
-      ...m,
-      senderType: m.senderId === conv.buyerId ? ("buyer" as const) : ("seller" as const),
+      id: m.id,
+      senderId: m.senderId,
+      body: m.body,
+      createdAt: m.createdAt,
+      senderType:
+        m.senderId === conv.buyerId || (conv.productId === null && m.sender.role === "ADMIN")
+          ? ("buyer" as const)
+          : ("seller" as const),
     }));
 
     res.json({
@@ -403,7 +444,7 @@ router.post("/:id/messages", async (req: Request, res: Response, next: NextFunct
       return;
     }
 
-    const isBuyer = conv.buyerId === ctx.userId;
+    const isBuyer = isBuyerSideActor(conv, ctx);
     const isSeller = !isBuyer && isSellerSideActor(conv, ctx);
     if (!isBuyer && !isSeller) {
       res.status(403).json({ success: false, message: "Không có quyền gửi tin nhắn" });
@@ -429,7 +470,7 @@ router.post("/:id/messages", async (req: Request, res: Response, next: NextFunct
       success: true,
       data: {
         ...msg,
-        senderType: msg.senderId === conv.buyerId ? ("buyer" as const) : ("seller" as const),
+        senderType: isBuyer ? ("buyer" as const) : ("seller" as const),
       },
     });
   } catch (err) {

@@ -280,3 +280,74 @@ export async function activateSubscriptionRequest(
 
   return { subscriptionExpiresAt };
 }
+
+export async function resolvePrimaryAdminId(tx: Prisma.TransactionClient) {
+  const preferred = await tx.user.findFirst({
+    where: { role: "ADMIN", isBanned: false, email: "admin@rewore.vn" },
+    select: { id: true },
+  });
+  if (preferred) return preferred.id;
+
+  const fallback = await tx.user.findFirst({
+    where: { role: "ADMIN", isBanned: false },
+    orderBy: { createdAt: "asc" },
+    select: { id: true },
+  });
+  return fallback?.id ?? null;
+}
+
+export async function appendAdminSellerMessage(
+  tx: Prisma.TransactionClient,
+  params: {
+    sellerUserId: string;
+    senderId: string;
+    senderRole: "SELLER" | "ADMIN";
+    body: string;
+  }
+) {
+  let conversation = await tx.conversation.findFirst({
+    where: {
+      sellerId: params.sellerUserId,
+      productId: null,
+      buyer: { role: "ADMIN" },
+    },
+    orderBy: { lastMessageAt: "desc" },
+  });
+
+  const now = new Date();
+  if (!conversation) {
+    const adminId =
+      params.senderRole === "ADMIN" ? params.senderId : await resolvePrimaryAdminId(tx);
+    if (!adminId || adminId === params.sellerUserId) return null;
+
+    conversation = await tx.conversation.create({
+      data: {
+        buyerId: adminId,
+        sellerId: params.sellerUserId,
+        productId: null,
+        lastMessageAt: now,
+        buyerReadAt: params.senderRole === "ADMIN" ? now : new Date(0),
+        sellerReadAt: params.senderRole === "SELLER" ? now : new Date(0),
+      },
+    });
+  } else {
+    await tx.conversation.update({
+      where: { id: conversation.id },
+      data: {
+        lastMessageAt: now,
+        ...(params.senderRole === "ADMIN" ? { buyerReadAt: now } : { sellerReadAt: now }),
+      },
+    });
+  }
+
+  const message = await tx.message.create({
+    data: {
+      conversationId: conversation.id,
+      senderId: params.senderId,
+      body: params.body,
+    },
+    select: { id: true, conversationId: true, createdAt: true },
+  });
+
+  return { conversationId: conversation.id, messageId: message.id };
+}

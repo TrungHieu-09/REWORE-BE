@@ -24,7 +24,12 @@ import {
 } from "../lib/product-hold";
 import { sendSellerReviewResultEmail } from "../lib/email";
 import { prisma } from "../lib/prisma";
-import { activateSubscriptionRequest, PLATFORM_BANK_ACCOUNT } from "../lib/seller-subscription";
+import {
+  activateSubscriptionRequest,
+  appendAdminSellerMessage,
+  buildSubscriptionTransferContent,
+  PLATFORM_BANK_ACCOUNT,
+} from "../lib/seller-subscription";
 import { createSupabaseSignedUrl } from "../lib/supabase-storage";
 import {
   INITIAL_REPUTATION,
@@ -581,6 +586,22 @@ router.patch("/sellers/:id/subscription", async (req: Request, res: Response, ne
         note: parsed.data.note || `Set seller subscription to ${subscriptionPlan}`,
       });
 
+      if (subscriptionPlan === "PREMIUM") {
+        const expiresLabel = subscriptionExpiresAt
+          ? subscriptionExpiresAt.toLocaleDateString("vi-VN")
+          : "Không giới hạn";
+        await appendAdminSellerMessage(tx, {
+          sellerUserId: existing.userId,
+          senderId: req.user!.userId,
+          senderRole: "ADMIN",
+          body: [
+            `[Đã kích hoạt gói Seller Premium]`,
+            `Shop: ${existing.shopName}`,
+            `Admin đã kích hoạt gói Premium cho shop. Hiệu lực đến: ${expiresLabel}.`,
+          ].join("\n"),
+        });
+      }
+
       return updated;
     });
 
@@ -667,6 +688,22 @@ router.post("/subscription-requests/:id/approve", async (req: Request, res: Resp
         note: parsed.data.note || `Approved ${existing.plan} for ${existing.durationMonths} month(s)`,
       });
 
+      const memoText = buildSubscriptionTransferContent(
+        existing.paymentReference || existing.id,
+        existing.durationMonths
+      );
+      await appendAdminSellerMessage(tx, {
+        sellerUserId: existing.sellerProfile.userId,
+        senderId: req.user!.userId,
+        senderRole: "ADMIN",
+        body: [
+          `[Đã kích hoạt gói Seller Premium ${existing.durationMonths} tháng]`,
+          `Shop: ${existing.sellerProfile.shopName}`,
+          `Nội dung CK: ${memoText}`,
+          `Admin đã kiểm tra chuyển khoản và kích hoạt thành công gói Premium. Hiệu lực đến: ${nextExpiresAt.toLocaleDateString("vi-VN")}.`,
+        ].join("\n"),
+      });
+
       return { updated, subscriptionExpiresAt: nextExpiresAt };
     });
 
@@ -690,7 +727,10 @@ router.post("/subscription-requests/:id/reject", async (req: Request, res: Respo
     }
 
     const requestId = String(req.params.id);
-    const existing = await prisma.sellerSubscriptionRequest.findUnique({ where: { id: requestId } });
+    const existing = await prisma.sellerSubscriptionRequest.findUnique({
+      where: { id: requestId },
+      include: { sellerProfile: true },
+    });
     if (!existing) {
       res.status(404).json({ success: false, message: "Subscription request not found" });
       return;
@@ -719,6 +759,17 @@ router.post("/subscription-requests/:id/reject", async (req: Request, res: Respo
         targetType: "SELLER_SUBSCRIPTION_REQUEST",
         targetId: requestId,
         note: parsed.data.reason,
+      });
+
+      await appendAdminSellerMessage(tx, {
+        sellerUserId: existing.sellerProfile.userId,
+        senderId: req.user!.userId,
+        senderRole: "ADMIN",
+        body: [
+          `[Từ chối kích hoạt gói Seller Premium ${existing.durationMonths} tháng]`,
+          `Shop: ${existing.sellerProfile.shopName}`,
+          `Lý do: ${parsed.data.reason}`,
+        ].join("\n"),
       });
 
       return updated;
