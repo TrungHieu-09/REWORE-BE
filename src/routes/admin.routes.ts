@@ -1475,6 +1475,8 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
     const [
       totalUsers,
       totalUsersAll,
+      totalAccountsAll,
+      totalAdmins,
       totalSellersApproved,
       totalSellersAll,
       activePremiumSellersCount,
@@ -1488,8 +1490,10 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
       approvedSubscriptions,
       pendingSubscriptions,
     ] = await Promise.all([
-      prisma.user.count({ where: { isBanned: false } }),
+      prisma.user.count({ where: { role: "BUYER", isBanned: false } }),
+      prisma.user.count({ where: { role: "BUYER" } }),
       prisma.user.count(),
+      prisma.user.count({ where: { role: "ADMIN", isBanned: false } }),
       prisma.sellerProfile.count({ where: { status: "APPROVED", user: { isBanned: false } } }),
       prisma.sellerProfile.count({ where: { status: "APPROVED" } }),
       prisma.sellerProfile.count({
@@ -1615,6 +1619,8 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
       data: {
         total_users: totalUsers,
         total_users_all: totalUsersAll,
+        total_accounts_all: totalAccountsAll,
+        total_admins: totalAdmins,
         total_sellers_approved: totalSellersApproved,
         total_sellers_all: totalSellersAll,
         active_premium_sellers_count: activePremiumSellersCount,
