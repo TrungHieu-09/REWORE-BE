@@ -12,10 +12,83 @@ import {
   MIN_REPUTATION_TO_BUY,
   REPUTATION_RULES,
   SHIP_DEADLINE_DAYS,
+  UNPAID_ORDER_HOURS,
   adjustUserReputation,
 } from "../lib/reputation";
 
 const router = Router();
+
+const BUYER_MARKED_PAID_PREFIX = "BUYER_MARKED_PAID:";
+
+const VIETQR_BANK_CODES: Record<string, string> = {
+  vietcombank: "VCB",
+  vcb: "VCB",
+  techcombank: "TCB",
+  tcb: "TCB",
+  "mb bank": "MB",
+  mbbank: "MB",
+  mb: "MB",
+  acb: "ACB",
+  vpbank: "VPB",
+  vpb: "VPB",
+  bidv: "BIDV",
+  vietinbank: "ICB",
+  icb: "ICB",
+  tpbank: "TPB",
+  tpb: "TPB",
+  sacombank: "STB",
+  stb: "STB",
+  agribank: "VBA",
+  vba: "VBA",
+  hdbank: "HDB",
+  hdb: "HDB",
+  shb: "SHB",
+  vib: "VIB",
+  ocb: "OCB",
+  msb: "MSB",
+  scb: "SCB",
+  eximbank: "EIB",
+  eib: "EIB",
+  seabank: "SEAB",
+  seab: "SEAB",
+  lpbank: "LPB",
+  lienvietpostbank: "LPB",
+  lpb: "LPB",
+  "nam a bank": "NAB",
+  nab: "NAB",
+  abbank: "ABB",
+  abb: "ABB",
+  "bac a bank": "BAB",
+  bab: "BAB",
+  vietabank: "VAB",
+  vab: "VAB",
+  pvcombank: "PVCB",
+  pvcb: "PVCB",
+  ncb: "NCB",
+  kienlongbank: "KLB",
+  klb: "KLB",
+  "viet capital bank": "BVB",
+  bvbank: "BVB",
+  bvb: "BVB",
+  cake: "CAKE",
+  ubank: "Ubank",
+  timo: "TIMO",
+};
+
+const resolveBankCode = (bankName?: string | null, bankBin?: string | null): string => {
+  const normalized = (bankName ?? "").trim().toLowerCase();
+  return VIETQR_BANK_CODES[normalized] || (bankBin ?? "").trim();
+};
+
+const extractBuyerMarkedPaidAt = (paymentMethod?: string | null): string | null =>
+  paymentMethod?.startsWith(BUYER_MARKED_PAID_PREFIX)
+    ? paymentMethod.slice(BUYER_MARKED_PAID_PREFIX.length) || null
+    : null;
+
+const formatOrderResponse = <T extends { paymentMethod?: string | null }>(order: T) => ({
+  ...order,
+  buyerMarkedPaidAt: extractBuyerMarkedPaidAt(order.paymentMethod),
+});
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────
 
@@ -126,7 +199,11 @@ router.get("/", authenticate, async (req: Request, res: Response, next: NextFunc
       prisma.order.count({ where }),
     ]);
 
-    res.json({ success: true, data, meta: { total, page, limit, totalPages: Math.ceil(total / limit) } });
+    res.json({
+      success: true,
+      data: data.map(formatOrderResponse),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    });
   } catch (err) { next(err); }
 });
 
@@ -321,8 +398,8 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
 
     res.status(201).json({
       success: true,
-      message: "Đã tạo đơn hàng. Vui lòng chuyển khoản để admin xác nhận thanh toán.",
-      data: order,
+      message: "Đã tạo đơn hàng. Vui lòng chuyển khoản và xác nhận thanh toán.",
+      data: formatOrderResponse(order),
     });
   } catch (err) { next(err); }
 });
@@ -372,8 +449,188 @@ router.get("/:id", authenticate, async (req: Request, res: Response, next: NextF
     if (order.buyerId !== req.user!.userId && !canViewAsSeller && req.user!.role !== "ADMIN") {
       res.status(403).json({ success: false, message: "Không có quyền xem đơn hàng này" }); return;
     }
-    res.json({ success: true, data: order });
+    res.json({ success: true, data: formatOrderResponse(order) });
   } catch (err) { next(err); }
+});
+
+router.get("/:id/payment-info", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const orderId = String(req.params.id);
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        buyerId: true,
+        sellerId: true,
+        totalPrice: true,
+        shippingFee: true,
+        seller: {
+          select: {
+            name: true,
+            sellerProfile: {
+              select: {
+                shopName: true,
+                bankName: true,
+                bankBin: true,
+                bankAccountName: true,
+                bankAccountNumber: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!order) {
+      res.status(404).json({ success: false, message: "Đơn hàng không tìm thấy" });
+      return;
+    }
+
+    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_ORDERS");
+    const canViewAsSeller = Boolean(sellerAccess && order.sellerId === sellerAccess.sellerId);
+    if (order.buyerId !== req.user!.userId && !canViewAsSeller && req.user!.role !== "ADMIN") {
+      res.status(403).json({ success: false, message: "Không có quyền xem thông tin thanh toán" });
+      return;
+    }
+
+    const sp = order.seller.sellerProfile;
+    const bankName = sp?.bankName?.trim() || "";
+    const accountNumber = sp?.bankAccountNumber?.trim() || "";
+    const accountName = sp?.bankAccountName?.trim() || "";
+    const bankCode = resolveBankCode(bankName, sp?.bankBin);
+    const configured = Boolean(accountNumber && accountName && bankName && bankName !== "Not provided");
+    const amount = Math.round(order.totalPrice + (order.shippingFee ?? 0));
+    const transferContent = `RW-${order.id.slice(-8).toUpperCase()}`;
+    const qrUrl =
+      configured && bankCode
+        ? `https://img.vietqr.io/image/${encodeURIComponent(bankCode)}-${encodeURIComponent(
+            accountNumber
+          )}-compact2.png?amount=${amount}&addInfo=${encodeURIComponent(
+            transferContent
+          )}&accountName=${encodeURIComponent(accountName)}`
+        : "";
+
+    res.json({
+      success: true,
+      data: {
+        configured,
+        payeeType: "SELLER" as const,
+        shopName: sp?.shopName || order.seller.name,
+        bankName,
+        bankCode,
+        accountNumber,
+        accountName,
+        memoPrefix: "RW-",
+        amount,
+        transferContent,
+        qrUrl,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:id/buyer-paid", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const orderId = String(req.params.id);
+    const order = await prisma.order.findUnique({ where: { id: orderId } });
+    if (!order) {
+      res.status(404).json({ success: false, message: "Đơn hàng không tìm thấy" });
+      return;
+    }
+    if (order.buyerId !== req.user!.userId && req.user!.role !== "ADMIN") {
+      res.status(403).json({ success: false, message: "Chỉ người mua của đơn hàng mới được báo đã chuyển khoản" });
+      return;
+    }
+    if (order.paymentStatus === "PAID") {
+      res.status(409).json({ success: false, message: "Đơn hàng này đã được xác nhận thanh toán" });
+      return;
+    }
+    if (order.status !== "PENDING") {
+      res.status(409).json({ success: false, message: "Đơn hàng không còn ở trạng thái chờ thanh toán" });
+      return;
+    }
+
+    const updated = await prisma.order.update({
+      where: { id: orderId },
+      data: {
+        paymentMethod: `${BUYER_MARKED_PAID_PREFIX}${new Date().toISOString()}`,
+      },
+      include: orderInclude,
+    });
+
+    res.json({
+      success: true,
+      message: "Đã thông báo cho người bán kiểm tra chuyển khoản.",
+      data: formatOrderResponse(updated),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/:id/confirm-payment", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const orderId = String(req.params.id);
+    const order = await prisma.order.findUnique({ where: { id: orderId } });
+    if (!order) {
+      res.status(404).json({ success: false, message: "Đơn hàng không tìm thấy" });
+      return;
+    }
+
+    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_ORDERS");
+    const isSeller = Boolean(sellerAccess && order.sellerId === sellerAccess.sellerId);
+    const isAdmin = req.user!.role === "ADMIN";
+    if (!isSeller && !isAdmin) {
+      res.status(403).json({ success: false, message: "Chỉ người bán của đơn hàng hoặc Admin mới được xác nhận đã nhận tiền" });
+      return;
+    }
+    if (order.paymentStatus === "PAID") {
+      res.status(409).json({ success: false, message: "Đơn hàng này đã được xác nhận thanh toán trước đó" });
+      return;
+    }
+    if (order.status !== "PENDING") {
+      res.status(409).json({ success: false, message: "Đơn hàng không còn ở trạng thái chờ thanh toán" });
+      return;
+    }
+
+    const now = new Date();
+    const paidOnTime = now.getTime() - order.createdAt.getTime() <= UNPAID_ORDER_HOURS * 3600 * 1000;
+    const paidAmount = Math.round(order.totalPrice + (order.shippingFee ?? 0));
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const nextOrder = await tx.order.update({
+        where: { id: orderId },
+        data: {
+          paymentStatus: "PAID",
+          paidAt: now,
+          paidAmount,
+          status: "CONFIRMED",
+        },
+        include: orderInclude,
+      });
+
+      if (paidOnTime) {
+        await adjustUserReputation(tx, {
+          userId: order.buyerId,
+          delta: REPUTATION_RULES.PAID_ON_TIME,
+          reason: "PAID_ON_TIME",
+          orderId,
+          note: "Thanh toán đơn hàng đúng hạn",
+        });
+      }
+
+      return nextOrder;
+    });
+
+    res.json({
+      success: true,
+      message: "Đã xác nhận nhận tiền. Hãy chuẩn bị và giao hàng.",
+      data: formatOrderResponse(updated),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post("/:id/payment-proof", authenticate, uploadPaymentProofImage, async (req: Request, res: Response, next: NextFunction) => {
@@ -406,7 +663,7 @@ router.post("/:id/payment-proof", authenticate, uploadPaymentProofImage, async (
     res.json({
       success: true,
       message: "Đã gửi chứng từ thanh toán. Admin sẽ xác nhận sau khi kiểm tra.",
-      data: updated,
+      data: formatOrderResponse(updated),
     });
   } catch (err) { next(err); }
 });
@@ -563,7 +820,7 @@ router.patch("/:id/status", authenticate, async (req: Request, res: Response, ne
       return nextOrder;
     });
 
-    res.json({ success: true, message: "Cập nhật trạng thái thành công", data: updated });
+    res.json({ success: true, message: "Cập nhật trạng thái thành công", data: formatOrderResponse(updated) });
   } catch (err) { next(err); }
 });
 
