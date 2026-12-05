@@ -19,6 +19,7 @@ import sellerRoutes from "./routes/seller.routes";
 import storiesRoutes from "./routes/stories.routes";
 import holdsRoutes from "./routes/holds.routes";
 import conversationsRoutes from "./routes/conversations.routes";
+import feedbackRoutes from "./routes/feedback.routes";
 import { startPendingRegistrationCleanupJob } from "./lib/pending-registration-cleanup";
 import { startAuctionCloserJob } from "./lib/auction-closer";
 
@@ -97,6 +98,7 @@ app.use("/api/seller", sellerRoutes);
 app.use("/api/stories", storiesRoutes);
 app.use("/api/holds", holdsRoutes);
 app.use("/api/conversations", conversationsRoutes);
+app.use("/api/feedback", feedbackRoutes);
 app.use("/admin", adminRoutes);
 app.use("/api/admin", adminRoutes);
 

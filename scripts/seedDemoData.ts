@@ -547,6 +547,7 @@ async function wipeNonAdminData() {
     await tx.cartItem.deleteMany();
     await tx.wishlistItem.deleteMany();
     await tx.review.deleteMany();
+    await tx.platformFeedback.deleteMany();
     await tx.bid.deleteMany();
     await tx.order.deleteMany();
     await tx.auction.deleteMany();
@@ -1385,6 +1386,139 @@ async function main() {
       },
     });
   }
+
+  // Tạo 10 Đánh giá dự án (6 Buyer + 4 Seller) gửi thẳng về Admin
+  const sellerByShop = (name: string) =>
+    sellerRecords.find((s) => s.shopName === name)?.userId ?? null;
+
+  await prisma.platformFeedback.createMany({
+    data: [
+      {
+        userId: buyerRecords[0]?.id ?? null,
+        authorType: "BUYER",
+        authorName: "Nguyễn Minh Thư",
+        authorLabel: "Sinh viên · TP.HCM",
+        rating: 5,
+        comment:
+          "Web dùng ok quá, ngồi ở nhà canh khui kiện bấm giữ hàng cái là chắc đơn, đỡ phải chạy ra shop chen chúc mà vẫn săn được đồ độc.",
+        status: "FEATURED",
+        isPinned: true,
+        createdAt: new Date("2026-12-05T02:15:00+07:00"),
+      },
+      {
+        userId: buyerRecords[1]?.id ?? null,
+        authorType: "BUYER",
+        authorName: "Trần Quốc Anh",
+        authorLabel: "Quận 2, TP.HCM",
+        rating: 5,
+        comment:
+          "Lướt mượt, nhìn phát biết món nào còn món nào có người giữ rồi. Đỡ cảnh nhắn 'chấm' trên IG xong đợi shop rep cả tiếng rồi báo hết.",
+        status: "FEATURED",
+        isPinned: true,
+        createdAt: new Date("2026-12-05T03:05:00+07:00"),
+      },
+      {
+        userId: buyerRecords[2]?.id ?? null,
+        authorType: "BUYER",
+        authorName: "Lê Khánh Huyền",
+        authorLabel: "Khách mua 2hand",
+        rating: 5,
+        comment:
+          "Hôm qua mới hốt được con áo khoác bên phòng đấu giá, giá nhảy công khai rõ ràng chứ không bị loạn comment như trong group FB.",
+        status: "REVIEWED",
+        isPinned: false,
+        createdAt: new Date("2026-12-05T03:40:00+07:00"),
+      },
+      {
+        userId: buyerRecords[3]?.id ?? null,
+        authorType: "BUYER",
+        authorName: "Phạm Hoàng Phúc",
+        authorLabel: "Thủ Đức, TP.HCM",
+        rating: 5,
+        comment:
+          "Bấm giữ hàng được khóa đơn 60 phút nên thong thả nhắn hỏi shop số đo rồi mới chuyển khoản, không sợ bị cướp đơn phút chót nữa.",
+        status: "REVIEWED",
+        isPinned: false,
+        createdAt: new Date("2026-12-05T04:25:00+07:00"),
+      },
+      {
+        userId: buyerRecords[4]?.id ?? null,
+        authorType: "BUYER",
+        authorName: "Võ Thanh Trúc",
+        authorLabel: "Bình Thạnh, TP.HCM",
+        rating: 5,
+        comment:
+          "Mấy shop trên này có duyệt hồ sơ với điểm uy tín rõ ràng nên ck trước cũng yên tâm. Nói chung web tiện, tối nằm lướt Story khui kiện cuốn phết.",
+        status: "NEW",
+        isPinned: false,
+        createdAt: new Date("2026-12-05T06:10:00+07:00"),
+      },
+      {
+        userId: buyerRecords[5]?.id ?? null,
+        authorType: "BUYER",
+        authorName: "Đặng Gia Hưng",
+        authorLabel: "Sinh viên FPTU",
+        rating: 4,
+        comment:
+          "Giao diện đơn giản dễ xài, đăng ký OTP lẹ. Mong sắp tới có thêm nhiều shop ở Sài Gòn lên đây để đỡ phải đi lùng từng page.",
+        status: "NEW",
+        isPinned: false,
+        createdAt: new Date("2026-12-05T07:20:00+07:00"),
+      },
+      {
+        userId: sellerByShop("3Bich Vintage"),
+        authorType: "SELLER",
+        authorName: "Chủ shop 3Bich Vintage",
+        authorLabel: "Chủ shop 3Bich Vintage",
+        shopName: "3Bich Vintage",
+        rating: 5,
+        comment:
+          "Từ hồi đăng bên này đỡ hẳn cảnh tin nhắn nổ tung rồi bán trùng đơn cho hai khách. Hệ thống tự khóa số lượng 1, ai bấm giữ trước thì lấy, nhàn đầu cực.",
+        status: "FEATURED",
+        isPinned: true,
+        createdAt: new Date("2026-12-05T02:50:00+07:00"),
+      },
+      {
+        userId: sellerByShop("Cáo Vintage"),
+        authorType: "SELLER",
+        authorName: "Chủ shop Cáo Vintage",
+        authorLabel: "Chủ shop Cáo Vintage",
+        shopName: "Cáo Vintage",
+        rating: 5,
+        comment:
+          "Ưng nhất vụ trừ điểm uy tín nếu giữ quá 60 phút không chốt. Khách bên mình toàn khách thiện chí, hạn chế hẳn mấy bạn giữ cho vui xong lặn mất tăm.",
+        status: "FEATURED",
+        isPinned: true,
+        createdAt: new Date("2026-12-05T04:05:00+07:00"),
+      },
+      {
+        userId: sellerByShop("Lọ Mọ Vintage"),
+        authorType: "SELLER",
+        authorName: "Chủ shop Lọ Mọ Vintage",
+        authorLabel: "Chủ shop Lọ Mọ Vintage",
+        shopName: "Lọ Mọ Vintage",
+        rating: 5,
+        comment:
+          "Gói Premium 75k/tháng mà mở được đấu giá tự động, hết giờ hệ thống tự tạo đơn cho người thắng luôn, đỡ phải ngồi lọc tay từng comment.",
+        status: "REVIEWED",
+        isPinned: false,
+        createdAt: new Date("2026-12-05T05:30:00+07:00"),
+      },
+      {
+        userId: sellerByShop("Hẻm Vintage Store"),
+        authorType: "SELLER",
+        authorName: "Chủ shop Hẻm Vintage Store",
+        authorLabel: "Chủ shop Hẻm Vintage Store",
+        shopName: "Hẻm Vintage Store",
+        rating: 5,
+        comment:
+          "Tiền hàng tách bạch rõ 95% của shop với 5% phí sàn nên cuối tuần đối soát lẹ lắm. Web dùng ổn áp, khách cũ bên IG qua đây đặt cũng khen dễ dùng.",
+        status: "NEW",
+        isPinned: false,
+        createdAt: new Date("2026-12-05T08:00:00+07:00"),
+      },
+    ],
+  });
 
   console.log("=== [Bước 6] Kiểm tra & Đối chiếu dữ liệu sau Seed ===");
   const [

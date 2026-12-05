@@ -5,6 +5,8 @@ import { z } from "zod";
 import {
   OrderStatus,
   PaymentStatus,
+  PlatformFeedbackAuthorType,
+  PlatformFeedbackStatus,
   Prisma,
   ProductStatus,
   ReportResolutionAction,
@@ -2283,6 +2285,147 @@ router.get("/settings", async (_req: Request, res: Response, next: NextFunction)
         recentLogs,
       },
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const updateFeedbackSchema = z.object({
+  status: z.enum(["NEW", "REVIEWED", "FEATURED"]).optional(),
+  isPinned: z.boolean().optional(),
+  adminNote: z.string().trim().max(500).optional().nullable(),
+});
+
+router.get("/feedback", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const authorType = String(req.query.authorType || "ALL").toUpperCase();
+    const status = String(req.query.status || "ALL").toUpperCase();
+    const search = String(req.query.search || "").trim();
+    const page = Math.max(1, parseInt(String(req.query.page || 1)));
+    const limit = Math.min(100, parseInt(String(req.query.limit || 50)));
+
+    const where: Prisma.PlatformFeedbackWhereInput = {};
+    if (authorType === "BUYER" || authorType === "SELLER") {
+      where.authorType = authorType as PlatformFeedbackAuthorType;
+    }
+    if (status === "NEW" || status === "REVIEWED" || status === "FEATURED") {
+      where.status = status as PlatformFeedbackStatus;
+    }
+    if (search) {
+      where.OR = [
+        { authorName: { contains: search, mode: "insensitive" } },
+        { authorLabel: { contains: search, mode: "insensitive" } },
+        { shopName: { contains: search, mode: "insensitive" } },
+        { comment: { contains: search, mode: "insensitive" } },
+      ];
+    }
+
+    const [items, total, allFeedbacks] = await Promise.all([
+      prisma.platformFeedback.findMany({
+        where,
+        include: {
+          user: {
+            select: {
+              id: true,
+              email: true,
+              name: true,
+              role: true,
+              reputation: true,
+              avatar: true,
+            },
+          },
+        },
+        orderBy: [{ isPinned: "desc" }, { createdAt: "desc" }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.platformFeedback.count({ where }),
+      prisma.platformFeedback.findMany({
+        select: { authorType: true, status: true, rating: true, isPinned: true },
+      }),
+    ]);
+
+    const totalAll = allFeedbacks.length;
+    const averageRating =
+      totalAll > 0
+        ? Number((allFeedbacks.reduce((sum, item) => sum + item.rating, 0) / totalAll).toFixed(1))
+        : 0;
+
+    res.json({
+      success: true,
+      data: items,
+      meta: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) },
+      summary: {
+        total: totalAll,
+        buyerCount: allFeedbacks.filter((x) => x.authorType === "BUYER").length,
+        sellerCount: allFeedbacks.filter((x) => x.authorType === "SELLER").length,
+        newCount: allFeedbacks.filter((x) => x.status === "NEW").length,
+        reviewedCount: allFeedbacks.filter((x) => x.status === "REVIEWED").length,
+        featuredCount: allFeedbacks.filter((x) => x.status === "FEATURED" || x.isPinned).length,
+        averageRating,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch("/feedback/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id);
+    const parsed = updateFeedbackSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors });
+      return;
+    }
+
+    const existing = await prisma.platformFeedback.findUnique({ where: { id } });
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Không tìm thấy đánh giá" });
+      return;
+    }
+
+    const nextStatus = parsed.data.status ?? existing.status;
+    const nextPinned =
+      parsed.data.isPinned !== undefined
+        ? parsed.data.isPinned
+        : nextStatus === "FEATURED"
+        ? true
+        : existing.isPinned;
+
+    const updated = await prisma.platformFeedback.update({
+      where: { id },
+      data: {
+        status: nextStatus as PlatformFeedbackStatus,
+        isPinned: nextPinned,
+        adminNote: parsed.data.adminNote !== undefined ? parsed.data.adminNote : existing.adminNote,
+      },
+      include: {
+        user: {
+          select: { id: true, email: true, name: true, role: true, reputation: true, avatar: true },
+        },
+      },
+    });
+
+    await createAdminActionLog(prisma, {
+      adminId: req.user!.userId,
+      actionType: "UPDATE_PLATFORM_FEEDBACK",
+      targetType: "PLATFORM_FEEDBACK",
+      targetId: id,
+      note: `Status: ${updated.status}, Pinned: ${updated.isPinned}`,
+    });
+
+    res.json({ success: true, data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete("/feedback/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id);
+    await prisma.platformFeedback.delete({ where: { id } });
+    res.json({ success: true, message: "Đã xoá đánh giá" });
   } catch (err) {
     next(err);
   }
