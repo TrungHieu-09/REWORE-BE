@@ -42,15 +42,9 @@ const PREMIUM_SELLERS: PremiumSellerSeed[] = [
 
 const FREE_SELLERS: FreeSellerSeed[] = [
   { shopName: "Kindal Used Clothing", email: "kindalusedclothing@gmail.com" },
-  { shopName: "Kinji Harajuku", email: "kinjiharajuku.thrift@gmail.com" },
-  { shopName: "Crossroads Trading", email: "crossroadstrading.2hand@gmail.com" },
   { shopName: "Rokit Vintage", email: "rokitvintage.store@gmail.com" },
   { shopName: "Episode Vintage", email: "episodevintage.shop@gmail.com" },
-  { shopName: "Kho Hàng Thùng Sài Gòn", email: "khohangthungsaigon@gmail.com" },
-  { shopName: "Sida House Vintage", email: "sidahousevintage@gmail.com" },
   { shopName: "2hand Station", email: "2handstation.vn@gmail.com" },
-  { shopName: "Cũ Kỹ Vintage", email: "cukyvintage.saigon@gmail.com" },
-  { shopName: "Oldies Thrift Saigon", email: "oldiesthriftsaigon@gmail.com" },
 ];
 
 const VIETNAMESE_LAST_NAMES = [
@@ -822,18 +816,18 @@ async function main() {
     ...freeSellerRecords.map((s) => ({ ...s, isPremium: false })),
   ];
 
-  console.log("=== [Bước 3] Tạo 50 Buyer (user01@rewore.vn .. user50@rewore.vn) ===");
+  console.log("=== [Bước 3] Tạo 15 Buyer (user01@rewore.vn .. user15@rewore.vn) ===");
   const buyers: Array<{ id: string; email: string; name: string; createdAt: Date }> = [];
-  for (let i = 1; i <= 50; i++) {
+  for (let i = 1; i <= 15; i++) {
     const num = String(i).padStart(2, "0");
     const lastName = VIETNAMESE_LAST_NAMES[(i - 1) % VIETNAMESE_LAST_NAMES.length];
     const midName = VIETNAMESE_MIDDLE_NAMES[Math.floor((i - 1) / 5) % VIETNAMESE_MIDDLE_NAMES.length];
     const firstName = VIETNAMESE_FIRST_NAMES[(i - 1) % VIETNAMESE_FIRST_NAMES.length];
     const fullName = `${lastName} ${midName} ${firstName}`;
-    const isDay5 = i > 32;
+    const isDay5 = i > 9;
     const createdAt = isDay5
-      ? new Date(`2026-12-05T${String(7 + Math.floor((i - 33) / 4)).padStart(2, "0")}:${String(10 + ((i * 7) % 45)).padStart(2, "0")}:00+07:00`)
-      : new Date(`2026-12-04T${String(8 + Math.floor((i - 1) / 3)).padStart(2, "0")}:${String(10 + ((i * 9) % 45)).padStart(2, "0")}:00+07:00`);
+      ? new Date(`2026-12-05T${String(7 + Math.floor((i - 10) / 2)).padStart(2, "0")}:${String(10 + ((i * 7) % 45)).padStart(2, "0")}:00+07:00`)
+      : new Date(`2026-12-04T${String(8 + Math.floor((i - 1) / 2)).padStart(2, "0")}:${String(10 + ((i * 9) % 45)).padStart(2, "0")}:00+07:00`);
 
     const buyer = await prisma.user.create({
       data: {
@@ -1017,9 +1011,9 @@ async function main() {
     .sort((a, b) => a.sortKey - b.sortKey)
     .map((x) => x.p);
 
-  const paidRegularProducts = shuffledProducts.slice(0, 38); // 38 PAID regular + 3 PAID auction = 41 PAID (85.4%)
-  const heldProducts = shuffledProducts.slice(38, 42); // 4 UNPAID/PENDING + ProductHold (8.3%)
-  const cancelledProducts = shuffledProducts.slice(42, 45); // 3 CANCELLED (6.3%) -> product vẫn giữ available!
+  const paidRegularProducts = shuffledProducts.slice(0, 12); // 12 PAID regular + 3 PAID auction = 15 PAID
+  const heldProducts = shuffledProducts.slice(12, 14); // 2 UNPAID/PENDING + ProductHold
+  const cancelledProducts = shuffledProducts.slice(14, 15); // 1 CANCELLED -> product vẫn giữ available!
   // 31 sản phẩm thường còn lại (45..75) + 3 sản phẩm từ đơn hủy = 34 sản phẩm AVAILABLE chưa bán (> 25-30 yêu cầu!)
 
   let createdOrdersCount = 0;
@@ -1590,10 +1584,10 @@ async function main() {
   });
 
   if (
-    buyerCount !== 50 ||
-    sellerCount !== 30 ||
+    buyerCount !== 15 ||
+    sellerCount !== 24 ||
     premiumSellerCount !== 20 ||
-    freeSellerCount !== 10 ||
+    freeSellerCount !== 4 ||
     premiumRevenueSum !== 3150000 ||
     feeSum !== exactFivePercentOfGmv ||
     feeSum + payoutSum !== gmvSum

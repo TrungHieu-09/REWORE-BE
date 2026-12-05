@@ -106,16 +106,16 @@ async function main() {
   });
 
   const checks = [
-    ["1. Active Buyers = 50", activeBuyers === 50],
-    ["2a. Active Sellers = 30", activeSellers === 30],
-    ["2b. 20 Premium + 10 Free", activePremiumSellers === 20 && freeSellers === 10],
+    ["1. Active Buyers = 15", activeBuyers === 15],
+    ["2a. Active Sellers = 24", activeSellers === 24],
+    ["2b. 20 Premium + 4 Free", activePremiumSellers === 20 && freeSellers === 4],
     ["3a. 20 Premium transactions", approvedSubs.length === 20],
     ["3b. Premium Revenue = 3,150,000 VND", premiumRevenue === 3150000],
     ["4a. Fee = exact 5% * GMV", feeRecorded === exact5Percent],
     ["4b. Fee + SellerPayout = GMV", feeRecorded + sellerNet === gmv],
     ["5. Total Revenue = Fee + 3,150,000", totalPlatformRevenue === feeRecorded + 3150000],
-    ["6. Available regular products >= 25", availableProducts >= 25],
-    ["7. Auctions = 7 (3 ENDED + 4 LIVE)", auctionsTotal === 7 && auctionsEnded === 3 && auctionsLive === 4],
+    ["6. Available regular products >= 20", availableProducts >= 20],
+    ["7. Auctions = 5 (1 ENDED + 4 LIVE)", auctionsTotal === 5 && auctionsEnded === 1 && auctionsLive === 4],
   ] as const;
 
   for (const [label, ok] of checks) {
@@ -213,8 +213,8 @@ async function main() {
     });
 
     const apiChecks = [
-      ["API 1. total_users == 50", ov.total_users === activeBuyers],
-      ["API 2a. total_sellers_approved == 30", ov.total_sellers_approved === approvedSellers],
+      ["API 1. total_users == 15", ov.total_users === activeBuyers],
+      ["API 2a. total_sellers_approved == 24", ov.total_sellers_approved === approvedSellers],
       ["API 2b. active_premium_sellers_count == 20", ov.active_premium_sellers_count === activePremiumSellers],
       ["API 3. gmv_total matches DB", ov.gmv_total === gmv],
       ["API 4. platform_fees_total == 5% GMV", ov.platform_fees_total === exact5Percent],
