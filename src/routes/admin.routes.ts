@@ -29,6 +29,7 @@ import {
   appendAdminSellerMessage,
   buildSubscriptionTransferContent,
   PLATFORM_BANK_ACCOUNT,
+  PREMIUM_MONTHLY_PRICE,
 } from "../lib/seller-subscription";
 import { createSupabaseSignedUrl } from "../lib/supabase-storage";
 import {
@@ -1453,9 +1454,17 @@ router.post("/orders/:id/refund", async (req: Request, res: Response, next: Next
   }
 });
 
+const formatLocalDateKey = (value: Date) => {
+  const year = value.getFullYear();
+  const month = String(value.getMonth() + 1).padStart(2, "0");
+  const day = String(value.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
 router.get("/stats/overview", async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const todayStart = new Date();
+    const now = new Date();
+    const todayStart = new Date(now);
     todayStart.setHours(0, 0, 0, 0);
 
     const paidValidWhere: Prisma.OrderWhereInput = {
@@ -1468,38 +1477,138 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
       totalUsersAll,
       totalSellersApproved,
       totalSellersAll,
+      activePremiumSellersCount,
       totalProducts,
       totalOrders,
       todayOrders,
-      gmv,
+      cancelledOrdersAggregate,
       pendingSellersCount,
       openReportsCount,
+      paidOrders,
+      approvedSubscriptions,
+      pendingSubscriptions,
     ] = await Promise.all([
       prisma.user.count({ where: { isBanned: false } }),
       prisma.user.count(),
       prisma.sellerProfile.count({ where: { status: "APPROVED", user: { isBanned: false } } }),
       prisma.sellerProfile.count({ where: { status: "APPROVED" } }),
+      prisma.sellerProfile.count({
+        where: {
+          status: "APPROVED",
+          user: { isBanned: false },
+          subscriptionPlan: "PREMIUM",
+          OR: [{ subscriptionExpiresAt: null }, { subscriptionExpiresAt: { gt: now } }],
+        },
+      }),
       prisma.product.count({ where: { status: { not: "REMOVED" } } }),
       prisma.order.count(),
       prisma.order.count({ where: { createdAt: { gte: todayStart } } }),
-      prisma.order.aggregate({ where: paidValidWhere, _sum: { totalPrice: true } }),
+      prisma.order.aggregate({
+        where: { status: { in: ["CANCELLED", "REFUNDED"] } },
+        _count: { _all: true },
+        _sum: { totalPrice: true },
+      }),
       prisma.sellerProfile.count({ where: { status: "PENDING" } }),
       prisma.report.count({ where: { status: "OPEN" } }),
+      prisma.order.findMany({
+        where: paidValidWhere,
+        select: {
+          id: true,
+          totalPrice: true,
+          platformFeeRate: true,
+          platformFeeAmount: true,
+          sellerPayoutAmount: true,
+          payoutPaidAt: true,
+        },
+      }),
+      prisma.sellerSubscriptionRequest.findMany({
+        where: { status: "APPROVED" },
+        include: {
+          sellerProfile: {
+            select: {
+              id: true,
+              shopName: true,
+              subscriptionPlan: true,
+              subscriptionExpiresAt: true,
+            },
+          },
+        },
+        orderBy: [{ reviewedAt: "desc" }, { createdAt: "desc" }],
+      }),
+      prisma.sellerSubscriptionRequest.findMany({
+        where: { status: "PENDING" },
+        include: {
+          sellerProfile: {
+            select: {
+              id: true,
+              shopName: true,
+              subscriptionPlan: true,
+              subscriptionExpiresAt: true,
+            },
+          },
+        },
+        orderBy: { createdAt: "desc" },
+      }),
     ]);
 
-    const paidOrders = await prisma.order.findMany({
-      where: paidValidWhere,
-      select: { totalPrice: true, platformFeeAmount: true, sellerPayoutAmount: true, payoutPaidAt: true },
-    });
     const feeRate = Number(process.env.PLATFORM_FEE_PERCENT || 5);
+    let gmvTotal = 0;
     let platformFeesTotal = 0;
+    let theoreticalFeesTotal = 0;
+    let sellerNetTotal = 0;
+    let paidOutToSellersTotal = 0;
     let pendingPayoutTotal = 0;
+    let feeAppliedOrdersCount = 0;
+    let zeroFeeOrdersCount = 0;
+    let settledOrdersCount = 0;
+    let pendingPayoutOrdersCount = 0;
+
     for (const o of paidOrders) {
-      const fee = o.platformFeeAmount ?? Math.round((o.totalPrice * feeRate) / 100);
-      const net = o.sellerPayoutAmount ?? o.totalPrice - fee;
+      const fee = Math.round(o.platformFeeAmount ?? (o.totalPrice * feeRate) / 100);
+      const standardFee = Math.round((o.totalPrice * feeRate) / 100);
+      const net = Math.round(o.sellerPayoutAmount ?? o.totalPrice - fee);
+      gmvTotal += o.totalPrice;
       platformFeesTotal += fee;
-      if (!o.payoutPaidAt) pendingPayoutTotal += net;
+      theoreticalFeesTotal += standardFee;
+      sellerNetTotal += net;
+      if (fee > 0) feeAppliedOrdersCount += 1;
+      else zeroFeeOrdersCount += 1;
+      if (o.payoutPaidAt) {
+        paidOutToSellersTotal += net;
+        settledOrdersCount += 1;
+      } else {
+        pendingPayoutTotal += net;
+        pendingPayoutOrdersCount += 1;
+      }
     }
+
+    const premiumRevenueTotal = approvedSubscriptions.reduce(
+      (sum, item) => sum + Number(item.amount ?? item.durationMonths * PREMIUM_MONTHLY_PRICE),
+      0
+    );
+    const premiumApprovedMonths = approvedSubscriptions.reduce(
+      (sum, item) => sum + item.durationMonths,
+      0
+    );
+    const premiumPendingTotal = pendingSubscriptions.reduce(
+      (sum, item) => sum + Number(item.amount ?? item.durationMonths * PREMIUM_MONTHLY_PRICE),
+      0
+    );
+    const totalPlatformRevenue = platformFeesTotal + premiumRevenueTotal;
+    const theoreticalPlatformRevenue = theoreticalFeesTotal + premiumRevenueTotal;
+
+    const mapSubItem = (item: (typeof approvedSubscriptions)[number]) => ({
+      id: item.id,
+      shopName: item.sellerProfile.shopName,
+      plan: item.plan,
+      durationMonths: item.durationMonths,
+      unitMonthlyPrice: PREMIUM_MONTHLY_PRICE,
+      amount: Number(item.amount ?? item.durationMonths * PREMIUM_MONTHLY_PRICE),
+      paymentReference: item.paymentReference,
+      status: item.status,
+      reviewedAt: item.reviewedAt,
+      createdAt: item.createdAt,
+    });
 
     res.json({
       success: true,
@@ -1508,15 +1617,36 @@ router.get("/stats/overview", async (_req: Request, res: Response, next: NextFun
         total_users_all: totalUsersAll,
         total_sellers_approved: totalSellersApproved,
         total_sellers_all: totalSellersAll,
+        active_premium_sellers_count: activePremiumSellersCount,
         total_products: totalProducts,
         total_orders: totalOrders,
         today_orders: todayOrders,
         paid_orders_count: paidOrders.length,
-        gmv_total: gmv._sum.totalPrice || 0,
+        cancelled_orders_count: cancelledOrdersAggregate._count._all,
+        cancelled_orders_gmv: cancelledOrdersAggregate._sum.totalPrice || 0,
+        gmv_total: gmvTotal,
         pending_sellers_count: pendingSellersCount,
         open_reports_count: openReportsCount,
+        fee_rate_percent: feeRate,
         platform_fees_total: platformFeesTotal,
+        theoretical_fees_total: theoreticalFeesTotal,
+        fee_applied_orders_count: feeAppliedOrdersCount,
+        zero_fee_orders_count: zeroFeeOrdersCount,
+        seller_net_total: sellerNetTotal,
+        paid_out_to_sellers_total: paidOutToSellersTotal,
+        settled_orders_count: settledOrdersCount,
         pending_payout_total: pendingPayoutTotal,
+        pending_payout_orders_count: pendingPayoutOrdersCount,
+        premium_monthly_price: PREMIUM_MONTHLY_PRICE,
+        premium_revenue_total: premiumRevenueTotal,
+        premium_approved_count: approvedSubscriptions.length,
+        premium_approved_months: premiumApprovedMonths,
+        premium_pending_total: premiumPendingTotal,
+        premium_pending_count: pendingSubscriptions.length,
+        total_platform_revenue: totalPlatformRevenue,
+        theoretical_platform_revenue: theoreticalPlatformRevenue,
+        premium_transactions: approvedSubscriptions.map(mapSubItem),
+        premium_pending_transactions: pendingSubscriptions.map(mapSubItem),
       },
     });
   } catch (err) {
@@ -1544,18 +1674,18 @@ router.get("/stats/growth", async (req: Request, res: Response, next: NextFuncti
     for (let i = 0; i < days; i += 1) {
       const date = new Date(from);
       date.setDate(from.getDate() + i);
-      const key = date.toISOString().slice(0, 10);
+      const key = formatLocalDateKey(date);
       buckets.set(key, { date: key, users_new: 0, orders_new: 0, gmv: 0 });
     }
 
     for (const user of users) {
-      const key = user.createdAt.toISOString().slice(0, 10);
+      const key = formatLocalDateKey(user.createdAt);
       const bucket = buckets.get(key);
       if (bucket) bucket.users_new += 1;
     }
 
     for (const order of orders) {
-      const key = order.createdAt.toISOString().slice(0, 10);
+      const key = formatLocalDateKey(order.createdAt);
       const bucket = buckets.get(key);
       if (!bucket) continue;
       bucket.orders_new += 1;
@@ -1573,16 +1703,55 @@ router.get("/stats/growth", async (req: Request, res: Response, next: NextFuncti
 router.get("/stats/top-sellers", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const limit = Math.min(50, Math.max(1, parseInt(String(req.query.limit || 10))));
-    const grouped = await prisma.order.groupBy({
-      by: ["sellerId"],
+    const feeRate = Number(process.env.PLATFORM_FEE_PERCENT || 5);
+    const paidOrders = await prisma.order.findMany({
       where: { paymentStatus: "PAID", status: { notIn: ["CANCELLED", "REFUNDED"] } },
-      _sum: { totalPrice: true },
-      _count: { _all: true },
-      orderBy: { _sum: { totalPrice: "desc" } },
-      take: limit,
+      select: {
+        sellerId: true,
+        totalPrice: true,
+        platformFeeAmount: true,
+        sellerPayoutAmount: true,
+        payoutPaidAt: true,
+      },
     });
 
-    const sellerIds = grouped.map((item) => item.sellerId);
+    const sellerTotals = new Map<
+      string,
+      {
+        total_orders: number;
+        gmv_total: number;
+        platform_fee_total: number;
+        seller_net_total: number;
+        paid_out_total: number;
+        pending_payout_total: number;
+      }
+    >();
+
+    for (const o of paidOrders) {
+      const fee = Math.round(o.platformFeeAmount ?? (o.totalPrice * feeRate) / 100);
+      const net = Math.round(o.sellerPayoutAmount ?? o.totalPrice - fee);
+      const current = sellerTotals.get(o.sellerId) ?? {
+        total_orders: 0,
+        gmv_total: 0,
+        platform_fee_total: 0,
+        seller_net_total: 0,
+        paid_out_total: 0,
+        pending_payout_total: 0,
+      };
+      current.total_orders += 1;
+      current.gmv_total += o.totalPrice;
+      current.platform_fee_total += fee;
+      current.seller_net_total += net;
+      if (o.payoutPaidAt) current.paid_out_total += net;
+      else current.pending_payout_total += net;
+      sellerTotals.set(o.sellerId, current);
+    }
+
+    const sorted = Array.from(sellerTotals.entries())
+      .sort((a, b) => b[1].gmv_total - a[1].gmv_total)
+      .slice(0, limit);
+
+    const sellerIds = sorted.map(([sellerId]) => sellerId);
     const sellers = await prisma.user.findMany({
       where: { id: { in: sellerIds } },
       select: {
@@ -1595,10 +1764,9 @@ router.get("/stats/top-sellers", async (req: Request, res: Response, next: NextF
     });
     const sellerById = new Map(sellers.map((seller) => [seller.id, seller]));
 
-    const data = grouped.map((item) => ({
-      seller: sellerById.get(item.sellerId) || { id: item.sellerId },
-      total_orders: item._count._all,
-      gmv_total: item._sum.totalPrice || 0,
+    const data = sorted.map(([sellerId, totals]) => ({
+      seller: sellerById.get(sellerId) || { id: sellerId },
+      ...totals,
     }));
 
     res.json({ success: true, data });
