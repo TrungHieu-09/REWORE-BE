@@ -2,13 +2,19 @@ import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from ".prisma/client";
 
-const connectionString = process.env.DIRECT_URL || process.env.DATABASE_URL;
+const connectionString = process.env.DATABASE_URL || process.env.DIRECT_URL;
 
 if (!connectionString) {
-  throw new Error("DIRECT_URL or DATABASE_URL is required");
+  throw new Error("DATABASE_URL or DIRECT_URL is required");
 }
 
-const adapter = new PrismaPg({ connectionString });
+const isSupabaseHost = /supabase\.(co|com)/i.test(connectionString);
+const hasSslMode = /[?&]sslmode=/i.test(connectionString);
+
+const adapter = new PrismaPg({
+  connectionString,
+  ...(isSupabaseHost && !hasSslMode ? { ssl: { rejectUnauthorized: false } } : {}),
+});
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;

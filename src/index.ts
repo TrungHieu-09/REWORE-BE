@@ -30,9 +30,33 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 
 // ─── Core Middleware ───────────────────────────────────────────────────────────
+const defaultCorsOrigins = ["http://localhost:3000", "https://reworesocial.vercel.app"];
+const configuredCorsOrigins = (process.env.CLIENT_URL || "")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+const allowedCorsOrigins = new Set([...defaultCorsOrigins, ...configuredCorsOrigins]);
+const vercelPreviewOriginPattern = /^https:\/\/reworesocial(?:-[a-z0-9-]+)?\.vercel\.app$/i;
+
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: (origin, callback) => {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+
+      const normalizedOrigin = origin.replace(/\/+$/, "");
+      if (
+        allowedCorsOrigins.has(normalizedOrigin) ||
+        vercelPreviewOriginPattern.test(normalizedOrigin)
+      ) {
+        callback(null, true);
+        return;
+      }
+
+      callback(new Error(`Origin ${origin} is not allowed by CORS`));
+    },
     credentials: true,
   })
 );
