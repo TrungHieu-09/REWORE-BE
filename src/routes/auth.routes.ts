@@ -6,9 +6,20 @@ import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { sendOtpEmail } from "../lib/email";
-import { REPUTATION_CONFIG, REPUTATION_RULES } from "../lib/reputation";
+import { REPUTATION_CONFIG } from "../lib/reputation";
 import { getEffectivePlan } from "../lib/subscription";
 import { cleanupExpiredPendingRegistrations } from "../lib/pending-registration-cleanup";
+import {
+  FREE_MONTHLY_PRODUCT_LIMIT,
+  isPremiumSellerSubscriptionActive,
+} from "../lib/auction-eligibility";
+import { appendSellerStaffAccess } from "../lib/seller-staff";
+import {
+  INITIAL_REPUTATION,
+  MIN_REPUTATION_TO_BUY,
+  MIN_REPUTATION_TO_SELL,
+  REPUTATION_RULES,
+} from "../lib/reputation";
 
 const router = Router();
 const JWT_SECRET = process.env.JWT_SECRET || "rewore_secret_key_change_in_prod";
@@ -62,6 +73,64 @@ const userSelect = {
   isVerified: true,
   createdAt: true,
   updatedAt: true,
+};
+
+const buildAuthUserPayload = async (userId: string) => {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      avatar: true,
+      bio: true,
+      phone: true,
+      address: true,
+      role: true,
+      reputation: true,
+      totalSales: true,
+      totalBids: true,
+      isVerified: true,
+      createdAt: true,
+      sellerProfile: {
+        select: {
+          shopName: true,
+          status: true,
+          subscriptionPlan: true,
+          subscriptionExpiresAt: true,
+          reviewedAt: true,
+          rejectedReason: true,
+        },
+      },
+    },
+  });
+
+  if (!user) return null;
+
+  const { sellerProfile, ...userWithoutSellerProfile } = user;
+  const isEffectivePremium = Boolean(
+    sellerProfile?.status === "APPROVED" &&
+      isPremiumSellerSubscriptionActive(sellerProfile)
+  );
+  const isExpired = Boolean(
+    sellerProfile?.subscriptionPlan === "PREMIUM" &&
+      sellerProfile.subscriptionExpiresAt &&
+      sellerProfile.subscriptionExpiresAt <= new Date()
+  );
+
+  const authUser = {
+    ...userWithoutSellerProfile,
+    sellerStatus: sellerProfile?.status ?? "NONE",
+    sellerShopName: sellerProfile?.status === "APPROVED" ? sellerProfile.shopName : null,
+    sellerSubscriptionPlan: isEffectivePremium ? ("PREMIUM" as const) : ("FREE" as const),
+    sellerRawSubscriptionPlan: sellerProfile?.subscriptionPlan ?? "FREE",
+    sellerSubscriptionExpiresAt: sellerProfile?.subscriptionExpiresAt ?? null,
+    sellerSubscriptionIsExpired: isExpired,
+    sellerApprovedAt: sellerProfile?.status === "APPROVED" ? sellerProfile.reviewedAt : null,
+    sellerSuspendedReason: sellerProfile?.status === "SUSPENDED" ? sellerProfile.rejectedReason : null,
+  };
+
+  return appendSellerStaffAccess(authUser);
 };
 
 const normalizeEmail = (email: string): string => email.trim().toLowerCase();
@@ -216,7 +285,7 @@ router.post("/register", async (req: Request, res: Response, next: NextFunction)
     const hashedPassword = await bcrypt.hash(password, 12);
 
     const user = await prisma.user.create({
-      data: { email, password: hashedPassword, name, isVerified: false },
+      data: { email, password: hashedPassword, name, isVerified: false, reputation: INITIAL_REPUTATION },
       select: { id: true, email: true, name: true },
     });
 
@@ -304,8 +373,8 @@ router.post("/login", async (req: Request, res: Response, next: NextFunction) =>
 
     const token = createJwtToken(user);
 
-    const { password: _pwd, ...userWithoutPassword } = user;
-    res.json({ success: true, token, user: userWithoutPassword });
+    const authUser = await buildAuthUserPayload(user.id);
+    res.json({ success: true, token, user: authUser });
   } catch (err) {
     next(err);
   }
@@ -399,7 +468,8 @@ router.post("/verify-otp", async (req: Request, res: Response, next: NextFunctio
 
     const token = createJwtToken(verifiedUser);
 
-    res.json({ success: true, token, user: verifiedUser });
+    const authUser = await buildAuthUserPayload(verifiedUser.id);
+    res.json({ success: true, token, user: authUser });
   } catch (err) {
     next(err);
   }
@@ -498,42 +568,11 @@ router.post("/resend-otp", async (req: Request, res: Response, next: NextFunctio
  */
 router.get("/me", authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const user = await prisma.user.findUnique({
-      where: { id: req.user!.userId },
-      select: {
-        id: true, email: true, name: true, avatar: true, bio: true,
-        phone: true, address: true, role: true, reputation: true,
-        totalSales: true, totalBids: true, isVerified: true, createdAt: true,
-        sellerProfile: {
-          select: {
-            status: true,
-            reviewedAt: true,
-            rejectedReason: true,
-            shopName: true,
-            subscriptionPlan: true,
-            subscriptionExpiresAt: true,
-          },
-        },
-      },
-    });
-
-    if (!user) {
+    const authUser = await buildAuthUserPayload(req.user!.userId);
+    if (!authUser) {
       res.status(404).json({ success: false, message: "User not found" });
       return;
     }
-
-    const { sellerProfile, ...userWithoutSellerProfile } = user;
-    const authUser = {
-      ...userWithoutSellerProfile,
-      sellerStatus: sellerProfile?.status ?? "NONE",
-      sellerApprovedAt: sellerProfile?.status === "APPROVED" ? sellerProfile.reviewedAt : null,
-      sellerSuspendedReason: sellerProfile?.status === "SUSPENDED" ? sellerProfile.rejectedReason : null,
-      sellerShopName: sellerProfile?.shopName ?? null,
-      sellerSubscriptionPlan: getEffectivePlan(sellerProfile).effectivePlan,
-      sellerRawSubscriptionPlan: sellerProfile?.subscriptionPlan ?? "FREE",
-      sellerSubscriptionExpiresAt: sellerProfile?.subscriptionExpiresAt ?? null,
-      sellerSubscriptionIsExpired: getEffectivePlan(sellerProfile).isExpired,
-    };
 
     res.json({
       success: true,
@@ -560,15 +599,15 @@ router.post("/logout", authenticate, (_req: Request, res: Response) => {
   res.json({ success: true, message: "Đăng xuất thành công. Vui lòng xóa token phía client." });
 });
 
-// Điểm uy tín của người dùng hiện tại, các mức ngưỡng và lịch sử cộng/trừ gần đây.
 router.get("/reputation", authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const userId = req.user!.userId;
     const [user, events] = await Promise.all([
-      prisma.user.findUnique({ where: { id: req.user!.userId }, select: { reputation: true } }),
+      prisma.user.findUnique({ where: { id: userId }, select: { reputation: true } }),
       prisma.reputationEvent.findMany({
-        where: { userId: req.user!.userId },
+        where: { userId },
         orderBy: { createdAt: "desc" },
-        take: 20,
+        take: 30,
         select: { id: true, delta: true, reason: true, note: true, orderId: true, createdAt: true },
       }),
     ]);
@@ -576,10 +615,10 @@ router.get("/reputation", authenticate, async (req: Request, res: Response, next
     res.json({
       success: true,
       data: {
-        score: user?.reputation ?? REPUTATION_CONFIG.initial,
-        minToSell: REPUTATION_CONFIG.minToSell,
-        minToBuy: REPUTATION_CONFIG.minToBuy,
-        newSellerListingLimit: REPUTATION_CONFIG.newSellerListingLimit,
+        score: user?.reputation ?? INITIAL_REPUTATION,
+        minToSell: MIN_REPUTATION_TO_SELL,
+        minToBuy: MIN_REPUTATION_TO_BUY,
+        newSellerListingLimit: FREE_MONTHLY_PRODUCT_LIMIT,
         rules: REPUTATION_RULES,
         events,
       },
@@ -598,7 +637,8 @@ const createResetToken = (user: { id: string; email: string; password: string })
     { expiresIn: RESET_TOKEN_EXPIRES_IN } as jwt.SignOptions
   );
 
-// Bước 1: gửi mã OTP 6 số về email. Luôn trả kết quả chung để không lộ email nào đã đăng ký.
+// Bước 1: kiểm tra email đã đăng ký chưa, nếu có thì gửi mã OTP 6 số về email.
+// Email chưa đăng ký sẽ nhận 404 kèm requiresRegister để giao diện hướng người dùng sang trang đăng ký.
 router.post("/forgot-password", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = forgotPasswordSchema.safeParse(req.body);
@@ -612,9 +652,9 @@ router.post("/forgot-password", async (req: Request, res: Response, next: NextFu
     }
 
     const email = normalizeEmail(parsed.data.email);
-    const genericResponse = {
+    const successResponse = {
       success: true,
-      message: "If an account exists with this email, a verification code has been sent.",
+      message: "Verification code has been sent to your email.",
       expiresInMinutes: OTP_EXPIRES_IN_MINUTES,
       resendCooldownSeconds: OTP_RESEND_COOLDOWN_SECONDS,
     };
@@ -624,8 +664,21 @@ router.post("/forgot-password", async (req: Request, res: Response, next: NextFu
       select: { id: true, email: true, name: true, isVerified: true, isBanned: true },
     });
 
-    if (!user || !user.isVerified || user.isBanned) {
-      res.json(genericResponse);
+    if (!user || !user.isVerified) {
+      res.status(404).json({
+        success: false,
+        message: "Email này chưa đăng ký tài khoản. Vui lòng đăng ký trước.",
+        requiresRegister: true,
+        email,
+      });
+      return;
+    }
+
+    if (user.isBanned) {
+      res.status(403).json({
+        success: false,
+        message: "Tài khoản này đang bị khoá. Vui lòng liên hệ admin để được hỗ trợ.",
+      });
       return;
     }
 
@@ -653,7 +706,7 @@ router.post("/forgot-password", async (req: Request, res: Response, next: NextFu
       data: { usedAt: new Date() },
     });
 
-    res.json(genericResponse);
+    res.json(successResponse);
   } catch (err) {
     next(err);
   }

@@ -18,13 +18,14 @@ import cartRoutes from "./routes/cart.routes";
 import reportsRoutes from "./routes/reports.routes";
 import adminRoutes from "./routes/admin.routes";
 import sellerRoutes from "./routes/seller.routes";
+import storiesRoutes from "./routes/stories.routes";
+import holdsRoutes from "./routes/holds.routes";
+import conversationsRoutes from "./routes/conversations.routes";
+import feedbackRoutes from "./routes/feedback.routes";
 import { startPendingRegistrationCleanupJob } from "./lib/pending-registration-cleanup";
 import { startAuctionCloserJob } from "./lib/auction-closer";
 import { startOrderMaintenanceJob } from "./lib/order-maintenance";
-import holdsRoutes from "./routes/holds.routes";
-import conversationsRoutes from "./routes/conversations.routes";
 import webhooksRoutes from "./routes/webhooks.routes";
-import storiesRoutes from "./routes/stories.routes";
 import walletRoutes from "./routes/wallet.routes";
 import notificationRoutes from "./routes/notifications.routes";
 import cronRoutes from "./routes/cron.routes";
@@ -36,13 +37,33 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 
 // ─── Core Middleware ───────────────────────────────────────────────────────────
-const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
+const defaultCorsOrigins = ["http://localhost:3000", "https://reworesocial.vercel.app"];
+const configuredCorsOrigins = (process.env.CLIENT_URL || "")
   .split(",")
-  .map((origin) => origin.trim().replace(/\/$/, ""))
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
   .filter(Boolean);
+const allowedCorsOrigins = new Set([...defaultCorsOrigins, ...configuredCorsOrigins]);
+const vercelPreviewOriginPattern = /^https:\/\/reworesocial(?:-[a-z0-9-]+)?\.vercel\.app$/i;
+
 app.use(
   cors({
-    origin: allowedOrigins.length === 1 ? allowedOrigins[0] : allowedOrigins,
+    origin: (origin, callback) => {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+
+      const normalizedOrigin = origin.replace(/\/+$/, "");
+      if (
+        allowedCorsOrigins.has(normalizedOrigin) ||
+        vercelPreviewOriginPattern.test(normalizedOrigin)
+      ) {
+        callback(null, true);
+        return;
+      }
+
+      callback(new Error(`Origin ${origin} is not allowed by CORS`));
+    },
     credentials: true,
   })
 );
@@ -115,6 +136,7 @@ app.use("/api/cron", cronRoutes);
 app.use("/api/conversations", conversationsRoutes);
 app.use("/api/reports", reportsRoutes);
 app.use("/api/seller", sellerRoutes);
+app.use("/api/feedback", feedbackRoutes);
 app.use("/admin", adminRoutes);
 app.use("/api/admin", adminRoutes);
 

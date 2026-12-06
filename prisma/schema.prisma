@@ -30,6 +30,33 @@ enum ProductStatus {
   REJECTED
 }
 
+enum HoldStatus {
+  ACTIVE
+  CONVERTED
+  RELEASED
+  EXPIRED
+}
+
+enum PaymentReviewReason {
+  UNMATCHED_CODE
+  AMOUNT_MISMATCH
+  ORDER_NOT_PENDING
+  LATE_PAYMENT
+  REFUND_REQUIRED
+}
+
+enum PaymentTransactionStatus {
+  MATCHED
+  NEEDS_REVIEW
+  IGNORED
+}
+
+enum PayoutStatus {
+  PENDING
+  PAID
+  CANCELLED
+}
+
 enum ProductAvailabilityStatus {
   upcoming_drop
   available
@@ -99,13 +126,6 @@ enum SellerStaffStatus {
   REVOKED
 }
 
-enum HoldStatus {
-  ACTIVE
-  CONVERTED
-  RELEASED
-  EXPIRED
-}
-
 enum ReportTargetType {
   USER
   PRODUCT
@@ -124,28 +144,35 @@ enum ReportResolutionAction {
   DISMISS
 }
 
+enum StoryType {
+  PHOTO
+  TEXT
+  DROP_PROMO
+  AUCTION_PROMO
+}
+
 // ─── Models ──────────────────────────────────────────────────────────────────
 
 model User {
-  id           String    @id @default(cuid())
-  email        String    @unique
-  password     String
-  name         String
-  avatar       String?
-  bio          String?
-  phone        String?
-  address      String?
-  role         Role      @default(BUYER)
-  isBanned     Boolean   @default(false)
-  bannedReason String?
-  bannedAt     DateTime?
-  reputation   Float     @default(80)
-  walletBalance Float    @default(0) @map("wallet_balance")
-  totalSales   Int       @default(0)
-  totalBids    Int       @default(0)
-  isVerified   Boolean   @default(false)
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  id            String    @id @default(cuid())
+  email         String    @unique
+  password      String
+  name          String
+  avatar        String?
+  bio           String?
+  phone         String?
+  address       String?
+  role          Role      @default(BUYER)
+  isBanned      Boolean   @default(false)
+  bannedReason  String?
+  bannedAt      DateTime?
+  walletBalance Float     @default(0) @map("wallet_balance")
+  reputation    Float     @default(100)
+  totalSales    Int       @default(0)
+  totalBids     Int       @default(0)
+  isVerified    Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
 
   // Relations
   products                   Product[]
@@ -178,7 +205,10 @@ model User {
   notifications              Notification[]
   conversationsAsBuyer       Conversation[]              @relation("ConversationBuyer")
   conversationsAsSeller      Conversation[]              @relation("ConversationSeller")
-  messagesSent               Message[]
+  messagesSent               Message[]                   @relation("MessageSender")
+  payoutsReceived            Payout[]                    @relation("PayoutSeller")
+  payoutsPaid                Payout[]                    @relation("PayoutAdmin")
+  platformFeedbacks          PlatformFeedback[]
 
   @@map("users")
 }
@@ -200,56 +230,6 @@ model ProductHold {
   @@map("product_holds")
 }
 
-model Conversation {
-  id            String   @id @default(cuid())
-  buyerId       String
-  sellerId      String
-  productId     String?
-  lastMessageAt DateTime @default(now())
-  buyerReadAt   DateTime @default(now())
-  sellerReadAt  DateTime @default(now())
-  createdAt     DateTime @default(now())
-
-  buyer    User      @relation("ConversationBuyer", fields: [buyerId], references: [id], onDelete: Cascade)
-  seller   User      @relation("ConversationSeller", fields: [sellerId], references: [id], onDelete: Cascade)
-  product  Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
-  messages Message[]
-
-  @@index([buyerId])
-  @@index([sellerId])
-  @@map("conversations")
-}
-
-model Message {
-  id             String   @id @default(cuid())
-  conversationId String
-  senderId       String
-  body           String
-  createdAt      DateTime @default(now())
-
-  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
-
-  @@index([conversationId, createdAt])
-  @@map("messages")
-}
-
-model ReputationEvent {
-  id        String   @id @default(cuid())
-  userId    String
-  delta     Int
-  reason    String
-  note      String?
-  orderId   String?
-  createdAt DateTime @default(now())
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@unique([userId, orderId, reason])
-  @@index([userId])
-  @@map("reputation_events")
-}
-
 model SellerProfile {
   id                    String                 @id @default(cuid())
   userId                String                 @unique
@@ -260,6 +240,7 @@ model SellerProfile {
   bankAccountName       String
   bankAccountNumber     String
   bankName              String
+  bankBin               String?
   pickupAddress         String
   status                SellerProfileStatus    @default(PENDING)
   subscriptionPlan      SellerSubscriptionPlan @default(FREE) @map("subscription_plan")
@@ -373,9 +354,9 @@ model Product {
   orderItems    Order[]
   wishlistItems WishlistItem[]
   cartItems     CartItem[]
+  stories       Story[]
   holds         ProductHold[]
   conversations Conversation[]
-  stories       Story[]
 
   @@map("products")
 }
@@ -436,6 +417,10 @@ model Order {
   buyerMarkedPaidAt  DateTime?     @map("buyer_marked_paid_at")
   shippedAt          DateTime?
   deliveredAt        DateTime?
+  paymentCode        String?       @unique
+  paymentMethod      String?
+  paidAmount         Int?
+  cancelReason       String?
   platformFeeRate    Float?
   platformFeeAmount  Float?
   sellerPayoutAmount Float?
@@ -444,10 +429,12 @@ model Order {
   updatedAt          DateTime      @updatedAt
 
   // Relations
-  buyer   User     @relation("BuyerOrders", fields: [buyerId], references: [id])
-  seller  User     @relation("SellerOrders", fields: [sellerId], references: [id])
-  product Product? @relation(fields: [productId], references: [id])
-  auction Auction? @relation(fields: [auctionId], references: [id])
+  buyer               User                 @relation("BuyerOrders", fields: [buyerId], references: [id])
+  seller              User                 @relation("SellerOrders", fields: [sellerId], references: [id])
+  product             Product?             @relation(fields: [productId], references: [id])
+  auction             Auction?             @relation(fields: [auctionId], references: [id])
+  paymentTransactions PaymentTransaction[]
+  payout              Payout?
 
   @@map("orders")
 }
@@ -557,18 +544,10 @@ model EmailOtp {
   @@map("email_otps")
 }
 
-enum StoryType {
-  PHOTO
-  TEXT
-  DROP_PROMO
-  AUCTION_PROMO
-}
-
-// Tin (story) hiển thị 24 giờ trên trang shop: ảnh, chữ, hoặc quảng bá một món / phiên đấu giá của chính người đăng.
 model Story {
   id              String    @id @default(cuid())
   authorId        String    @map("author_id")
-  storyType       StoryType @map("story_type")
+  storyType       StoryType @default(PHOTO) @map("story_type")
   caption         String?
   sublabel        String?
   mediaUrl        String?   @map("media_url")
@@ -579,7 +558,7 @@ model Story {
   ctaHref         String?   @map("cta_href")
   expiresAt       DateTime  @map("expires_at")
   createdAt       DateTime  @default(now()) @map("created_at")
-  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
 
   author    User            @relation(fields: [authorId], references: [id], onDelete: Cascade)
   product   Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
@@ -588,7 +567,7 @@ model Story {
   reactions StoryReaction[]
   replies   StoryReply[]
 
-  @@index([authorId])
+  @@index([authorId, expiresAt])
   @@index([expiresAt])
   @@map("stories")
 }
@@ -708,4 +687,142 @@ model Notification {
   @@index([userId, createdAt])
   @@index([userId, readAt])
   @@map("notifications")
+}
+
+model Conversation {
+  id            String   @id @default(cuid())
+  buyerId       String
+  sellerId      String
+  productId     String?
+  lastMessageAt DateTime @default(now())
+  buyerReadAt   DateTime @default(now())
+  sellerReadAt  DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  buyer    User      @relation("ConversationBuyer", fields: [buyerId], references: [id], onDelete: Cascade)
+  seller   User      @relation("ConversationSeller", fields: [sellerId], references: [id], onDelete: Cascade)
+  product  Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
+  messages Message[]
+
+  @@index([buyerId])
+  @@index([sellerId])
+  @@map("conversations")
+}
+
+model Message {
+  id             String   @id @default(cuid())
+  conversationId String
+  senderId       String
+  body           String
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation("MessageSender", fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+model PaymentTransaction {
+  id              String                   @id @default(cuid())
+  sepayId         String                   @unique
+  orderId         String?
+  amount          Int
+  content         String
+  code            String?
+  referenceCode   String?
+  gateway         String?
+  transactionDate DateTime?
+  status          PaymentTransactionStatus
+  reviewReason    PaymentReviewReason?
+  reviewNote      String?
+  resolvedBy      String?
+  resolvedAt      DateTime?
+  rawPayload      Json
+  createdAt       DateTime                 @default(now())
+
+  order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([reviewReason])
+  @@index([status])
+  @@map("payment_transactions")
+}
+
+model Payout {
+  id                String       @id @default(cuid())
+  orderId           String       @unique
+  sellerId          String
+  grossAmount       Int
+  platformFee       Int
+  netAmount         Int
+  status            PayoutStatus @default(PENDING)
+  bankName          String
+  bankAccountNumber String
+  bankAccountHolder String
+  bankBin           String?
+  transferReference String?
+  note              String?
+  paidAt            DateTime?
+  paidBy            String?
+  createdAt         DateTime     @default(now())
+
+  order      Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  seller     User  @relation("PayoutSeller", fields: [sellerId], references: [id])
+  paidByUser User? @relation("PayoutAdmin", fields: [paidBy], references: [id])
+
+  @@index([sellerId])
+  @@index([status])
+  @@index([paidBy])
+  @@map("payouts")
+}
+
+model ReputationEvent {
+  id        String   @id @default(cuid())
+  userId    String
+  delta     Int
+  reason    String
+  note      String?
+  orderId   String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orderId, reason])
+  @@index([userId])
+  @@map("reputation_events")
+}
+
+enum PlatformFeedbackAuthorType {
+  BUYER
+  SELLER
+}
+
+enum PlatformFeedbackStatus {
+  NEW
+  REVIEWED
+  FEATURED
+}
+
+model PlatformFeedback {
+  id          String                     @id @default(cuid())
+  userId      String?
+  authorType  PlatformFeedbackAuthorType
+  authorName  String
+  authorLabel String?
+  shopName    String?
+  rating      Int                        @default(5)
+  comment     String
+  status      PlatformFeedbackStatus     @default(NEW)
+  adminNote   String?
+  isPinned    Boolean                    @default(false)
+  createdAt   DateTime                   @default(now())
+  updatedAt   DateTime                   @updatedAt
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([authorType])
+  @@index([status])
+  @@index([createdAt])
+  @@map("platform_feedbacks")
 }

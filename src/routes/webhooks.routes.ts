@@ -3,6 +3,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { prisma } from "../lib/prisma";
 import { activateSubscription } from "../lib/subscription";
 import { notify } from "../lib/notifications";
+import { activateSubscriptionRequest, extractSubscriptionTransferCode, normalizeTransferText } from "../lib/seller-subscription";
 import { completeWithdrawal, creditTopup } from "../lib/wallet";
 
 const router = Router();
@@ -107,6 +108,37 @@ router.post("/sepay", async (req: Request, res: Response, next: NextFunction) =>
       }
       void notify({ userId: users[0].id, type: "WALLET_TOPUP", title: "Nạp ví thành công", body: `+${amount.toLocaleString("vi-VN")} ₫ đã vào ví của bạn.`, link: "/seller/wallet" });
       res.json({ success: true, message: "Wallet credited" });
+      return;
+    }
+
+    // Gói Premium theo mã mới của trang Premium (RWPREM..., vd "RWPREMAB123MXY - Premium 3 thang").
+    const amountIn = Number(body.transferAmount ?? 0);
+    const normalizedText = normalizeTransferText(text.toUpperCase());
+    const pendingSubs = await prisma.sellerSubscriptionRequest.findMany({
+      where: { status: "PENDING", paymentReference: { not: null } },
+      include: { sellerProfile: true },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+    });
+    const matchedSub = pendingSubs.find((item) => {
+      const ref = normalizeTransferText(extractSubscriptionTransferCode(item.paymentReference || ""));
+      return ref.length >= 6 && normalizedText.includes(ref) && amountIn >= Number(item.amount || 0);
+    });
+    if (matchedSub) {
+      await prisma.$transaction((tx) =>
+        activateSubscriptionRequest(tx, {
+          requestId: matchedSub.id,
+          sellerProfileId: matchedSub.sellerProfileId,
+          currentExpiresAt: matchedSub.sellerProfile.subscriptionExpiresAt,
+          durationMonths: matchedSub.durationMonths,
+          note: `Tự động kích hoạt khi nhận chuyển khoản (SePay)${body.referenceCode ? ` [BankTx:WEBHOOK:${body.referenceCode}]` : ""}`,
+        })
+      );
+      res.json({ success: true, message: "Subscription activated" });
+      return;
+    }
+    if (/RWPREM/i.test(text)) {
+      res.json({ success: true, message: "Ignored: subscription request not found or already handled" });
       return;
     }
 

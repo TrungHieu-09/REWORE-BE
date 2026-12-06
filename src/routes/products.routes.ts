@@ -14,6 +14,37 @@ import { ensureSellerForListing, getSellerAccessContext } from "../lib/seller-ac
 class InsufficientWalletError extends Error {}
 
 const router = Router();
+import { releaseExpiredHolds } from "../lib/product-hold";
+
+const CATEGORY_ALIASES: Record<string, string[]> = {
+  jackets: ["Jackets", "Áo khoác"],
+  "áo khoác": ["Jackets", "Áo khoác"],
+  shirts: ["Shirts", "Áo"],
+  áo: ["Shirts", "Áo"],
+  dresses: ["Dresses", "Váy"],
+  váy: ["Dresses", "Váy"],
+  denim: ["Denim", "Quần"],
+  quần: ["Denim", "Quần"],
+  hoodies: ["Hoodies"],
+  bags: ["Bags", "Túi"],
+  túi: ["Bags", "Túi"],
+  accessories: ["Accessories", "Giày", "Phụ kiện", "Vintage"],
+  "phụ kiện": ["Accessories", "Giày", "Phụ kiện"],
+  giày: ["Accessories", "Giày"],
+};
+
+const buildCategoryFilter = (rawCategory: string): Prisma.ProductWhereInput => {
+  const trimmed = rawCategory.trim();
+  const aliases = CATEGORY_ALIASES[trimmed.toLowerCase()];
+  if (aliases) {
+    return {
+      OR: aliases.map((label) => ({
+        category: { equals: label, mode: "insensitive" as const },
+      })),
+    };
+  }
+  return { category: { equals: trimmed, mode: "insensitive" } };
+};
 
 const parseOptionalStringArray = (value: unknown) => {
   if (value === undefined) return undefined;
@@ -31,6 +62,32 @@ const parseOptionalStringArray = (value: unknown) => {
   }
 };
 
+const MAX_PRODUCT_IMAGES = 10;
+
+const resolveOrderedImages = (
+  existingUrls: string[] | undefined,
+  uploadedUrls: string[],
+  imageOrder: string[] | undefined
+): string[] => {
+  if (imageOrder && imageOrder.length > 0) {
+    const resolved: string[] = [];
+    for (const token of imageOrder) {
+      if (token.startsWith("url:")) {
+        const url = token.slice(4).trim();
+        if (url) resolved.push(url);
+      } else if (token.startsWith("file:")) {
+        const fileIndex = Number(token.slice(5));
+        const url = Number.isInteger(fileIndex) ? uploadedUrls[fileIndex] : undefined;
+        if (url) resolved.push(url);
+      }
+      if (resolved.length >= MAX_PRODUCT_IMAGES) break;
+    }
+    return resolved;
+  }
+
+  return [...(existingUrls ?? []), ...uploadedUrls].slice(0, MAX_PRODUCT_IMAGES);
+};
+
 const createProductSchema = z.object({
   title: z.string().min(3, "Tên sản phẩm tối thiểu 3 ký tự"),
   description: z.string().trim().default(""),
@@ -39,17 +96,36 @@ const createProductSchema = z.object({
   condition: z.enum(["NEW", "LIKE_NEW", "GOOD", "FAIR", "POOR"]),
   quantity: z.coerce.number().int().refine((value) => value === 1, "Quantity must be 1 for second-hand products").optional().default(1),
   images: z.preprocess(parseOptionalStringArray, z.array(z.string()).optional().default([])),
+  imageOrder: z.preprocess(parseOptionalStringArray, z.array(z.string()).optional()),
   brand: z.string().optional(),
   size: z.string().optional(),
   color: z.string().optional(),
+  availabilityStatus: z.enum(["available", "upcoming_drop"]).optional().default("available"),
   tags: z.preprocess(parseOptionalStringArray, z.array(z.string()).optional().default([])),
 });
 
-const updateProductSchema = createProductSchema.omit({ quantity: true }).partial();
+const updateProductSchema = createProductSchema
+  .omit({ quantity: true })
+  .partial()
+  .extend({
+    status: z.enum(["ACTIVE", "INACTIVE"]).optional(),
+  });
 
 const productInclude = {
   seller: {
     select: publicSellerSelect,
+  },
+  auction: {
+    select: {
+      id: true,
+      status: true,
+      startPrice: true,
+      currentBid: true,
+      minIncrement: true,
+      startTime: true,
+      endTime: true,
+      _count: { select: { bids: true } },
+    },
   },
   _count: { select: { wishlistItems: true } },
 };
@@ -94,10 +170,17 @@ const productInclude = {
  */
 router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    await releaseExpiredHolds();
     const page = Math.max(1, parseInt(String(req.query.page || 1)));
     const limit = Math.min(100, parseInt(String(req.query.limit || 12)));
-    const { category, condition, minPrice, maxPrice, search, sellerId, sortBy } = req.query;
+    const { category, condition, minPrice, maxPrice, search, sellerId, sortBy, availabilityStatus } = req.query;
     const requestedSellerId = sellerId ? String(sellerId) : undefined;
+    const requestedAvailability = availabilityStatus ? String(availabilityStatus).trim() : undefined;
+    const validAvailability = ["available", "upcoming_drop", "held", "sold"].includes(
+      requestedAvailability || ""
+    )
+      ? (requestedAvailability as "available" | "upcoming_drop" | "held" | "sold")
+      : undefined;
     const sellerAccess = req.user && requestedSellerId
       ? (await getSellerAccessContext(req.user.userId)) ??
         (await getSellerAccessContext(req.user.userId))
@@ -110,8 +193,9 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
 
     const where: Prisma.ProductWhereInput = {
       ...(canViewSellerInventory ? {} : { status: { in: ["ACTIVE", "AUCTION"] } }),
-      ...(category && { category: category as string }),
+      ...(category ? buildCategoryFilter(String(category)) : {}),
       ...(condition && { condition: condition as Prisma.EnumProductConditionFilter }),
+      ...(validAvailability && { availabilityStatus: validAvailability }),
       ...(requestedSellerId && { sellerId: requestedSellerId }),
       ...(minPrice || maxPrice ? { price: { ...(minPrice && { gte: Number(minPrice) }), ...(maxPrice && { lte: Number(maxPrice) }) } } : {}),
       ...(search && {
@@ -134,7 +218,35 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
       prisma.product.count({ where }),
     ]);
 
-    res.json({ success: true, data: data.map(formatProductSeller), meta: { total, page, limit, totalPages: Math.ceil(total / limit) } });
+    const heldProductIds = data.filter((p) => p.availabilityStatus === "held").map((p) => p.id);
+    const activeHolds = heldProductIds.length
+      ? await prisma.productHold.findMany({
+          where: {
+            productId: { in: heldProductIds },
+            status: "ACTIVE",
+            expiresAt: { gt: new Date() },
+          },
+          select: { productId: true, userId: true, expiresAt: true },
+        })
+      : [];
+    const holdByProductId = new Map(activeHolds.map((h) => [h.productId, h]));
+
+    res.json({
+      success: true,
+      data: data.map((product) => {
+        const activeHold = holdByProductId.get(product.id);
+        return {
+          ...formatProductSeller(product),
+          hold: activeHold
+            ? {
+                expiresAt: activeHold.expiresAt,
+                heldByMe: Boolean(req.user && activeHold.userId === req.user.userId),
+              }
+            : null,
+        };
+      }),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    });
   } catch (err) { next(err); }
 });
 
@@ -158,6 +270,7 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
 router.get("/:id", optionalAuthenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const productId = String(req.params.id);
+    await releaseExpiredHolds(productId);
     const product = await prisma.product.findUnique({
       where: { id: productId },
       include: { ...productInclude, auction: true },
@@ -176,19 +289,21 @@ router.get("/:id", optionalAuthenticate, async (req: Request, res: Response, nex
     // Tăng view count
     await prisma.product.update({ where: { id: productId }, data: { viewCount: { increment: 1 } } });
 
-    const activeHold =
-      product.availabilityStatus === "held"
-        ? await prisma.productHold.findFirst({
-            where: { productId, status: "ACTIVE", expiresAt: { gt: new Date() } },
-            select: { userId: true, expiresAt: true },
-          })
-        : null;
+    const activeHold = await prisma.productHold.findFirst({
+      where: { productId, status: "ACTIVE", expiresAt: { gt: new Date() } },
+      select: { expiresAt: true, userId: true },
+    });
 
     res.json({
       success: true,
       data: {
         ...formatProductSeller(product),
-        hold: activeHold ? { expiresAt: activeHold.expiresAt, heldByMe: activeHold.userId === req.user?.userId } : null,
+        hold: activeHold
+          ? {
+              expiresAt: activeHold.expiresAt,
+              heldByMe: Boolean(req.user && activeHold.userId === req.user.userId),
+            }
+          : null,
       },
     });
   } catch (err) { next(err); }
@@ -258,18 +373,18 @@ router.post("/", authenticate, uploadProductImages, async (req: Request, res: Re
       }
     }
 
-    const uploadedImages = await Promise.all(
-      productImageFiles.map(async (file) => {
-        const uploaded = await uploadToSupabase(file, "product-images", "products");
-        uploadedProductPaths.push(uploaded.path);
-        return uploaded.publicUrl;
-      })
-    );
+    const uploadedImages = (
+      await Promise.all(
+        productImageFiles.map(async (file) => {
+          const uploaded = await uploadToSupabase(file, "product-images", "products");
+          uploadedProductPaths.push(uploaded.path);
+          return uploaded.publicUrl;
+        })
+      )
+    ).filter((url): url is string => Boolean(url));
 
-    const images = [
-      ...parsed.data.images,
-      ...uploadedImages.filter((url): url is string => Boolean(url)),
-    ];
+    const { imageOrder, images: existingUrls, ...productData } = parsed.data;
+    const images = resolveOrderedImages(existingUrls, uploadedImages, imageOrder);
 
     // Người dùng thường (role BUYER) đăng bán thì chờ admin duyệt; seller do admin cấp và admin đăng thẳng lên cửa hàng.
     const needsReview = req.user!.role === "BUYER";
@@ -277,7 +392,7 @@ router.post("/", authenticate, uploadProductImages, async (req: Request, res: Re
     const fee = sellerAccess.isAdmin ? 0 : listingFeeFor(parsed.data.price);
     const created = await prisma.$transaction(async (tx) => {
       const product = await tx.product.create({
-        data: { ...parsed.data, images, sellerId: sellerAccess.sellerId, status: needsReview ? "PENDING_REVIEW" : "ACTIVE" },
+        data: { ...productData, images, sellerId: sellerAccess.sellerId, status: needsReview ? "PENDING_REVIEW" : "ACTIVE" },
         include: productInclude,
       });
       const charged = await chargeListingFee(tx, sellerAccess.sellerId, product.id, fee, product.title);
@@ -353,6 +468,25 @@ router.put("/:id", authenticate, uploadProductImages, async (req: Request, res: 
       res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors }); return;
     }
 
+    if (parsed.data.status && !["ACTIVE", "INACTIVE"].includes(existing.status)) {
+      res.status(409).json({
+        success: false,
+        message: `Không thể đổi trạng thái sản phẩm đang ở trạng thái ${existing.status}`,
+      });
+      return;
+    }
+
+    if (
+      parsed.data.availabilityStatus &&
+      ["sold", "held"].includes(existing.availabilityStatus)
+    ) {
+      res.status(409).json({
+        success: false,
+        message: `Không thể đổi lịch Drop khi sản phẩm đang ở trạng thái ${existing.availabilityStatus}`,
+      });
+      return;
+    }
+
     const uploadedImages = await Promise.all(
       productImageFiles.map(async (file) => {
         const uploaded = await uploadToSupabase(file, "product-images", "products");
@@ -362,9 +496,15 @@ router.put("/:id", authenticate, uploadProductImages, async (req: Request, res: 
     );
 
     const imageUrls = uploadedImages.filter((url): url is string => Boolean(url));
+    const { imageOrder, images: existingUrls, ...productFields } = parsed.data;
+    const nextImages =
+      imageOrder?.length || imageUrls.length
+        ? resolveOrderedImages(existingUrls, imageUrls, imageOrder)
+        : existingUrls;
+
     const data = {
-      ...parsed.data,
-      ...(imageUrls.length ? { images: [...(parsed.data.images ?? []), ...imageUrls] } : {}),
+      ...productFields,
+      ...(nextImages !== undefined ? { images: nextImages } : {}),
     };
 
     // Người bán thường sửa nội dung món đồ (không phải chỉ đổi giá) thì phải được duyệt lại.
@@ -417,6 +557,109 @@ router.delete("/:id", authenticate, async (req: Request, res: Response, next: Ne
     await prisma.product.delete({ where: { id: productId } });
     res.json({ success: true, message: "Sản phẩm đã được xóa" });
   } catch (err) { next(err); }
+});
+
+router.patch("/:id/release-hold", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const productId = String(req.params.id);
+    const sellerAccess =
+      (await getSellerAccessContext(req.user!.userId, "MANAGE_PRODUCTS")) ??
+      (await getSellerAccessContext(req.user!.userId, "MANAGE_ORDERS"));
+
+    if (!sellerAccess) {
+      res.status(403).json({ success: false, message: "Không có quyền giải phóng giữ chỗ sản phẩm" });
+      return;
+    }
+
+    const existing = await prisma.product.findUnique({
+      where: { id: productId },
+      include: {
+        auction: { select: { id: true, status: true } },
+      },
+    });
+
+    if (!existing) {
+      res.status(404).json({ success: false, message: "Sản phẩm không tìm thấy" });
+      return;
+    }
+
+    if (!sellerAccess.isAdmin && existing.sellerId !== sellerAccess.sellerId) {
+      res.status(403).json({ success: false, message: "Sản phẩm không thuộc về shop của bạn" });
+      return;
+    }
+
+    if (existing.auction && ["LIVE", "UPCOMING"].includes(existing.auction.status)) {
+      res.status(409).json({
+        success: false,
+        message: "Sản phẩm đang nằm trong phiên đấu giá hoạt động, hãy hủy đấu giá trước",
+      });
+      return;
+    }
+
+    const activeOrders = await prisma.order.findMany({
+      where: {
+        productId,
+        status: { in: ["PENDING", "CONFIRMED", "PAID", "SHIPPED"] },
+      },
+      select: { id: true, status: true, paymentStatus: true, createdAt: true },
+    });
+
+    const activePaidOrConfirmedOrder = activeOrders.find(
+      (o) => o.paymentStatus === "PAID" || o.status !== "PENDING"
+    );
+    if (activePaidOrConfirmedOrder) {
+      res.status(409).json({
+        success: false,
+        message: "Sản phẩm đang gắn với đơn hàng đã xác nhận hoặc đã thanh toán",
+      });
+      return;
+    }
+
+    const holdThreshold = new Date(Date.now() - 15 * 60 * 1000);
+    const activeFreshHold = activeOrders.find(
+      (o) => o.status === "PENDING" && o.paymentStatus === "UNPAID" && o.createdAt > holdThreshold
+    );
+    if (activeFreshHold) {
+      res.status(409).json({
+        success: false,
+        message: "Đơn hàng đang trong thời gian giữ chỗ 15 phút chờ thanh toán",
+      });
+      return;
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      if (activeOrders.length > 0) {
+        await tx.order.updateMany({
+          where: {
+            productId,
+            status: "PENDING",
+            paymentStatus: "UNPAID",
+          },
+          data: {
+            status: "CANCELLED",
+            note: "[Hold expired >15m]: Released by seller",
+          },
+        });
+      }
+
+      return tx.product.update({
+        where: { id: productId },
+        data: {
+          status: "ACTIVE",
+          availabilityStatus: "available",
+        },
+        include: productInclude,
+      });
+    });
+
+    res.json({
+      success: true,
+      message: "Đã giải phóng giữ chỗ và đưa sản phẩm về ACTIVE",
+      data: formatProductSeller(updated),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 export default router;

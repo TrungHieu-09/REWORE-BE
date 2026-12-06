@@ -1,7 +1,5 @@
 import { prisma } from "./prisma";
-import { calculateOrderSettlement } from "./platform-fee";
-import { paidOrderFields, settleAuctionPayment } from "./wallet";
-import { notify } from "./notifications";
+import { finalizeAuction } from "./auction-lifecycle";
 
 let auctionCloserTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -12,93 +10,20 @@ let auctionCloserTimer: ReturnType<typeof setInterval> | null = null;
  * - Nếu không có bid nào → trả product về ACTIVE
  */
 export async function closeEndedAuctions(): Promise<void> {
-  const now = new Date();
-
-  // Lấy tất cả phiên LIVE đã hết giờ
-  const expiredAuctions = await prisma.auction.findMany({
-    where: { status: "LIVE", endTime: { lte: now } },
-    include: {
-      product: true,
-      bids: {
-        where: { isWinning: true },
-        orderBy: { amount: "desc" },
-        take: 1,
-      },
-    },
+  // Dùng chung logic kết thúc phiên (lib/auction-lifecycle): chuyển tiền giữ trong ví, tạo đơn, mở chat với người thắng.
+  const expired = await prisma.auction.findMany({
+    where: { status: "LIVE", endTime: { lte: new Date() } },
+    select: { id: true },
+    take: 50,
   });
-
-  if (expiredAuctions.length === 0) return;
-
-  console.log(`[AUCTION CLOSER] Found ${expiredAuctions.length} expired auction(s) to close.`);
-
-  const settledMessages: { buyerId: string; sellerId: string; amount: number; title: string }[] = [];
-  for (const auction of expiredAuctions) {
+  if (expired.length === 0) return;
+  console.log(`[AUCTION CLOSER] Found ${expired.length} expired auction(s) to close.`);
+  for (const auction of expired) {
     try {
-      await prisma.$transaction(async (tx) => {
-        const winningBid = auction.bids[0] ?? null;
-
-        // Cập nhật auction → ENDED, lưu winner
-        await tx.auction.update({
-          where: { id: auction.id },
-          data: {
-            status: "ENDED",
-            winnerId: winningBid?.bidderId ?? null,
-          },
-        });
-
-        if (winningBid) {
-          // Tiền ra giá nằm sẵn trong ví: chuyển sang ví người bán, đơn đã thanh toán.
-          const paid = await settleAuctionPayment(tx, {
-            buyerId: winningBid.bidderId,
-            sellerId: auction.sellerId,
-            auctionId: auction.id,
-            amount: winningBid.amount,
-            title: auction.product?.title ?? "sản phẩm",
-          });
-          if (paid) {
-            settledMessages.push({ buyerId: winningBid.bidderId, sellerId: auction.sellerId, amount: winningBid.amount, title: auction.product?.title ?? "sản phẩm" });
-          }
-          // Tạo Order cho winner
-          await tx.order.create({
-            data: {
-              buyerId: winningBid.bidderId,
-              sellerId: auction.sellerId,
-              productId: auction.productId,
-              auctionId: auction.id,
-              totalPrice: winningBid.amount,
-              ...calculateOrderSettlement(winningBid.amount),
-              shippingFee: 0,
-              ...(paid ? paidOrderFields(winningBid.amount) : { status: "PENDING" as const, paymentStatus: "UNPAID" as const }),
-            },
-          });
-
-          // Đánh dấu sản phẩm là INACTIVE cho đến khi delivered
-          await tx.product.update({
-            where: { id: auction.productId },
-            data: { status: "INACTIVE" },
-          });
-
-          console.log(
-            `[AUCTION CLOSER] Auction ${auction.id} ENDED — winner: ${winningBid.bidderId}, amount: ${winningBid.amount}`
-          );
-        } else {
-          // Không có ai bid → trả product về ACTIVE
-          await tx.product.update({
-            where: { id: auction.productId },
-            data: { status: "ACTIVE" },
-          });
-
-          console.log(`[AUCTION CLOSER] Auction ${auction.id} ENDED — no bids, product restored to ACTIVE.`);
-        }
-      });
+      await finalizeAuction(auction.id);
     } catch (err) {
       console.error(`[AUCTION CLOSER] Failed to close auction ${auction.id}:`, err);
     }
-  }
-
-  for (const info of settledMessages) {
-    void notify({ userId: info.buyerId, type: "AUCTION_WON", title: "Bạn đã thắng đấu giá", body: `"${info.title}" · ${info.amount.toLocaleString("vi-VN")} ₫ đã trừ từ ví. Người bán sẽ gửi hàng.`, link: "/profile#orders" });
-    void notify({ userId: info.sellerId, type: "AUCTION_SOLD", title: "Phiên đấu giá đã bán được", body: `+${info.amount.toLocaleString("vi-VN")} ₫ vào ví. Hãy gửi hàng cho người thắng.`, link: "/seller/orders" });
   }
 }
 

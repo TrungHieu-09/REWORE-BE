@@ -26,7 +26,7 @@ async function main() {
       name: "Old Soul Studio",
       role: "SELLER",
       isVerified: true,
-      reputation: 78,
+      reputation: 100,
       totalSales: 24,
       bio: "Curated vintage & archival fashion. Specializing in 70s-90s designer pieces.",
     },

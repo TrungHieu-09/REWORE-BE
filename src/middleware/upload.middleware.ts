@@ -30,9 +30,11 @@ const sellerIdentityUpload = createImageUpload(3).fields([
   { name: "selfieImage", maxCount: 1 },
 ]);
 
-const productImagesUpload = createImageUpload(10).fields([
-  { name: "images", maxCount: 10 },
-  { name: "productImages", maxCount: 10 },
+const MAX_PRODUCT_IMAGES = 10;
+
+const productImagesUpload = createImageUpload(MAX_PRODUCT_IMAGES).fields([
+  { name: "images", maxCount: MAX_PRODUCT_IMAGES },
+  { name: "productImages", maxCount: MAX_PRODUCT_IMAGES },
 ]);
 
 const paymentProofUpload = createImageUpload(1).fields([
@@ -40,9 +42,14 @@ const paymentProofUpload = createImageUpload(1).fields([
   { name: "proof", maxCount: 1 },
 ]);
 
-const storyImageUpload = createImageUpload(1).fields([{ name: "image", maxCount: 1 }]);
+const storyMediaUpload = createImageUpload(1).fields([
+  { name: "image", maxCount: 1 },
+  { name: "media", maxCount: 1 },
+]);
 
-const avatarUpload = createImageUpload(1).fields([{ name: "avatar", maxCount: 1 }]);
+const avatarMediaUpload = createImageUpload(1).fields([
+  { name: "avatar", maxCount: 1 },
+]);
 
 export type SellerIdentityUploadFiles = Partial<
   Record<
@@ -59,6 +66,8 @@ export type SellerIdentityUploadFileSet = {
 
 export type ProductImageUploadFiles = Partial<Record<"images" | "productImages", Express.Multer.File[]>>;
 export type PaymentProofUploadFiles = Partial<Record<"paymentProof" | "proof", Express.Multer.File[]>>;
+export type StoryMediaUploadFiles = Partial<Record<"image" | "media", Express.Multer.File[]>>;
+export type AvatarMediaUploadFiles = Partial<Record<"avatar", Express.Multer.File[]>>;
 
 const runUpload = (
   uploadHandler: ReturnType<ReturnType<typeof createImageUpload>["fields"]>,
@@ -94,17 +103,16 @@ export const uploadPaymentProofImage = (req: Request, res: Response, next: NextF
   runUpload(paymentProofUpload, req, res, next);
 };
 
-export const uploadAvatarImage = (req: Request, res: Response, next: NextFunction) => {
-  runUpload(avatarUpload, req, res, next);
-};
-
 export const uploadStoryImage = (req: Request, res: Response, next: NextFunction) => {
-  runUpload(storyImageUpload, req, res, next);
+  runUpload(storyMediaUpload, req, res, next);
 };
 
-export const getStoryImageFile = (files?: Partial<Record<"image", Express.Multer.File[]>>) => files?.image?.[0];
+export const uploadAvatarImage = (req: Request, res: Response, next: NextFunction) => {
+  runUpload(avatarMediaUpload, req, res, next);
+};
 
-export const getAvatarUploadFile = (files?: Partial<Record<"avatar", Express.Multer.File[]>>) => files?.avatar?.[0];
+export const getAvatarUploadFile = (files?: AvatarMediaUploadFiles) =>
+  files?.avatar?.[0];
 
 export const getSellerIdentityUploadFiles = (files?: SellerIdentityUploadFiles): SellerIdentityUploadFileSet => ({
   idCardFrontFile: files?.id_card_front?.[0] ?? files?.idCardFrontImage?.[0],
@@ -119,3 +127,6 @@ export const getProductImageUploadFiles = (files?: ProductImageUploadFiles) => [
 
 export const getPaymentProofUploadFile = (files?: PaymentProofUploadFiles) =>
   files?.paymentProof?.[0] ?? files?.proof?.[0];
+
+export const getStoryMediaUploadFile = (files?: StoryMediaUploadFiles) =>
+  files?.image?.[0] ?? files?.media?.[0];

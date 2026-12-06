@@ -38,7 +38,7 @@ export const getSellerOwnerContext = async (userId: string) => {
 };
 
 // Quyền thao tác với shop: chủ shop hoặc admin. Không còn nhân viên/phân quyền con.
-export const getSellerAccessContext = async (userId: string) => {
+export const getSellerAccessContext = async (userId: string, _permission?: string) => {
   const user = await prisma.user.findUnique({ where: { id: userId }, select: sellerOwnerSelect });
   if (!user) return null;
 
