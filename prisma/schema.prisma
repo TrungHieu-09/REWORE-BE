@@ -26,6 +26,8 @@ enum ProductStatus {
   INACTIVE
   HIDDEN
   REMOVED
+  PENDING_REVIEW
+  REJECTED
 }
 
 enum ProductAvailabilityStatus {
@@ -97,6 +99,13 @@ enum SellerStaffStatus {
   REVOKED
 }
 
+enum HoldStatus {
+  ACTIVE
+  CONVERTED
+  RELEASED
+  EXPIRED
+}
+
 enum ReportTargetType {
   USER
   PRODUCT
@@ -130,7 +139,8 @@ model User {
   isBanned     Boolean   @default(false)
   bannedReason String?
   bannedAt     DateTime?
-  reputation   Float     @default(0)
+  reputation   Float     @default(80)
+  walletBalance Float    @default(0) @map("wallet_balance")
   totalSales   Int       @default(0)
   totalBids    Int       @default(0)
   isVerified   Boolean   @default(false)
@@ -152,13 +162,92 @@ model User {
   reviewedSellerProfiles     SellerProfile[]             @relation("SellerProfileReviewer")
   sellerStatusActions        SellerStatusHistory[]       @relation("SellerStatusHistoryActor")
   reportsMade                Report[]                    @relation("ReportsMade")
+  stories                    Story[]
+  storyViews                 StoryView[]
+  storyReactions             StoryReaction[]
+  storyReplies               StoryReply[]
   reportsResolved            Report[]                    @relation("ReportsResolved")
   adminActionLogs            AdminActionLog[]            @relation("AdminActionLogs")
   sellerSubscriptionRequests SellerSubscriptionRequest[] @relation("SellerSubscriptionRequestReviewer")
   sellerStaffOwned           SellerStaff[]               @relation("SellerStaffOwner")
   sellerStaffMemberships     SellerStaff[]               @relation("SellerStaffUser")
+  reputationEvents           ReputationEvent[]
+  productHolds               ProductHold[]
+  walletTransactions         WalletTransaction[]
+  walletWithdrawals          WalletWithdrawal[]
+  notifications              Notification[]
+  conversationsAsBuyer       Conversation[]              @relation("ConversationBuyer")
+  conversationsAsSeller      Conversation[]              @relation("ConversationSeller")
+  messagesSent               Message[]
 
   @@map("users")
+}
+
+model ProductHold {
+  id        String     @id @default(cuid())
+  productId String
+  userId    String
+  status    HoldStatus @default(ACTIVE)
+  expiresAt DateTime
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([productId, status])
+  @@index([userId, status])
+  @@map("product_holds")
+}
+
+model Conversation {
+  id            String   @id @default(cuid())
+  buyerId       String
+  sellerId      String
+  productId     String?
+  lastMessageAt DateTime @default(now())
+  buyerReadAt   DateTime @default(now())
+  sellerReadAt  DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  buyer    User      @relation("ConversationBuyer", fields: [buyerId], references: [id], onDelete: Cascade)
+  seller   User      @relation("ConversationSeller", fields: [sellerId], references: [id], onDelete: Cascade)
+  product  Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
+  messages Message[]
+
+  @@index([buyerId])
+  @@index([sellerId])
+  @@map("conversations")
+}
+
+model Message {
+  id             String   @id @default(cuid())
+  conversationId String
+  senderId       String
+  body           String
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+model ReputationEvent {
+  id        String   @id @default(cuid())
+  userId    String
+  delta     Int
+  reason    String
+  note      String?
+  orderId   String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orderId, reason])
+  @@index([userId])
+  @@map("reputation_events")
 }
 
 model SellerProfile {
@@ -265,6 +354,8 @@ model Product {
   category           String
   condition          ProductCondition          @default(GOOD)
   status             ProductStatus             @default(ACTIVE)
+  reviewNote         String?                   @map("review_note")
+  reviewedAt         DateTime?                 @map("reviewed_at")
   quantity           Int                       @default(1)
   availabilityStatus ProductAvailabilityStatus @default(available) @map("availability_status")
   brand              String?
@@ -282,6 +373,9 @@ model Product {
   orderItems    Order[]
   wishlistItems WishlistItem[]
   cartItems     CartItem[]
+  holds         ProductHold[]
+  conversations Conversation[]
+  stories       Story[]
 
   @@map("products")
 }
@@ -305,6 +399,7 @@ model Auction {
   seller  User    @relation(fields: [sellerId], references: [id])
   bids    Bid[]
   order   Order?
+  stories Story[]
 
   @@map("auctions")
 }
@@ -325,23 +420,28 @@ model Bid {
 }
 
 model Order {
-  id              String        @id @default(cuid())
-  buyerId         String
-  sellerId        String
-  productId       String?
-  auctionId       String?       @unique
-  totalPrice      Float
-  shippingFee     Float         @default(0)
-  paymentStatus   PaymentStatus @default(UNPAID)
-  status          OrderStatus   @default(PENDING)
-  qrCodeRef       String?
-  shippingAddress String?
-  note            String?
-  paidAt          DateTime?
-  shippedAt       DateTime?
-  deliveredAt     DateTime?
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  id                 String        @id @default(cuid())
+  buyerId            String
+  sellerId           String
+  productId          String?
+  auctionId          String?       @unique
+  totalPrice         Float
+  shippingFee        Float         @default(0)
+  paymentStatus      PaymentStatus @default(UNPAID)
+  status             OrderStatus   @default(PENDING)
+  qrCodeRef          String?
+  shippingAddress    String?
+  note               String?
+  paidAt             DateTime?
+  buyerMarkedPaidAt  DateTime?     @map("buyer_marked_paid_at")
+  shippedAt          DateTime?
+  deliveredAt        DateTime?
+  platformFeeRate    Float?
+  platformFeeAmount  Float?
+  sellerPayoutAmount Float?
+  payoutPaidAt       DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
 
   // Relations
   buyer   User     @relation("BuyerOrders", fields: [buyerId], references: [id])
@@ -455,4 +555,157 @@ model EmailOtp {
   @@index([email])
   @@index([userId])
   @@map("email_otps")
+}
+
+enum StoryType {
+  PHOTO
+  TEXT
+  DROP_PROMO
+  AUCTION_PROMO
+}
+
+// Tin (story) hiển thị 24 giờ trên trang shop: ảnh, chữ, hoặc quảng bá một món / phiên đấu giá của chính người đăng.
+model Story {
+  id              String    @id @default(cuid())
+  authorId        String    @map("author_id")
+  storyType       StoryType @map("story_type")
+  caption         String?
+  sublabel        String?
+  mediaUrl        String?   @map("media_url")
+  backgroundStyle String?   @map("background_style")
+  productId       String?   @map("product_id")
+  auctionId       String?   @map("auction_id")
+  ctaText         String?   @map("cta_text")
+  ctaHref         String?   @map("cta_href")
+  expiresAt       DateTime  @map("expires_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  author    User            @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  product   Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
+  auction   Auction?        @relation(fields: [auctionId], references: [id], onDelete: SetNull)
+  views     StoryView[]
+  reactions StoryReaction[]
+  replies   StoryReply[]
+
+  @@index([authorId])
+  @@index([expiresAt])
+  @@map("stories")
+}
+
+model StoryView {
+  id       String   @id @default(cuid())
+  storyId  String   @map("story_id")
+  viewerId String   @map("viewer_id")
+  viewedAt DateTime @default(now()) @map("viewed_at")
+
+  story  Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  viewer User  @relation(fields: [viewerId], references: [id], onDelete: Cascade)
+
+  @@unique([storyId, viewerId])
+  @@index([viewerId])
+  @@map("story_views")
+}
+
+model StoryReaction {
+  id        String   @id @default(cuid())
+  storyId   String   @map("story_id")
+  userId    String   @map("user_id")
+  emoji     String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  story Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([storyId, userId])
+  @@map("story_reactions")
+}
+
+model StoryReply {
+  id        String   @id @default(cuid())
+  storyId   String   @map("story_id")
+  senderId  String   @map("sender_id")
+  message   String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  story  Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  sender User  @relation(fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@index([storyId])
+  @@map("story_replies")
+}
+
+enum WalletTransactionType {
+  TOPUP
+  LISTING_FEE
+  LISTING_REFUND
+  WITHDRAWAL
+  WITHDRAWAL_REFUND
+  AUCTION_FORFEIT
+  AUCTION_COMPENSATION
+  AUCTION_PAYMENT
+  AUCTION_SALE
+}
+
+enum WalletWithdrawalStatus {
+  PENDING
+  COMPLETED
+  REJECTED
+}
+
+// Ví của người bán: nạp tiền qua chuyển khoản vào tài khoản sàn, trừ phí sàn khi đăng bán.
+model WalletTransaction {
+  id           String                @id @default(cuid())
+  userId       String
+  type         WalletTransactionType
+  amount       Float
+  balanceAfter Float                 @map("balance_after")
+  refId        String?               @map("ref_id")
+  externalRef  String?               @unique @map("external_ref")
+  note         String?
+  createdAt    DateTime              @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([refId])
+  @@map("wallet_transactions")
+}
+
+// Yêu cầu rút tiền từ ví về tài khoản ngân hàng của người bán. Tiền bị trừ ngay khi gửi yêu cầu, từ chối thì hoàn lại.
+model WalletWithdrawal {
+  id            String                 @id @default(cuid())
+  userId        String
+  amount        Float
+  bankName      String                 @map("bank_name")
+  accountNumber String                 @map("account_number")
+  accountName   String                 @map("account_name")
+  status        WalletWithdrawalStatus @default(PENDING)
+  note          String?
+  processedBy   String?                @map("processed_by")
+  processedAt   DateTime?              @map("processed_at")
+  createdAt     DateTime               @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([status])
+  @@map("wallet_withdrawals")
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String    @default("")
+  link      String?
+  readAt    DateTime? @map("read_at")
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
+  @@map("notifications")
 }

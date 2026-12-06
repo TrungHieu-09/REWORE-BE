@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { prisma } from "../lib/prisma";
+import { REPUTATION_LOCKED_MESSAGE } from "../lib/reputation";
 
 const JWT_SECRET = process.env.JWT_SECRET || "rewore_secret_key_change_in_prod";
 
@@ -19,6 +20,10 @@ declare global {
   }
 }
 
+const LOCKED_USER_ALLOWED_PATHS = new Set(["/api/auth/me", "/api/auth/reputation"]);
+const isLockedUserAllowedPath = (req: Request) =>
+  req.method === "GET" && LOCKED_USER_ALLOWED_PATHS.has(req.originalUrl.split("?")[0].replace(/\/+$/, ""));
+
 export const authenticate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
 
@@ -33,7 +38,7 @@ export const authenticate = async (req: Request, res: Response, next: NextFuncti
     const decoded = jwt.verify(token, JWT_SECRET) as JwtPayload;
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
-      select: { id: true, email: true, role: true, isBanned: true },
+      select: { id: true, email: true, role: true, isBanned: true, reputation: true },
     });
 
     if (!user) {
@@ -43,6 +48,12 @@ export const authenticate = async (req: Request, res: Response, next: NextFuncti
 
     if (user.isBanned) {
       res.status(403).json({ success: false, message: "Account is banned" });
+      return;
+    }
+
+    // Điểm uy tín về 0: khoá mọi thao tác, chỉ còn xem thông tin tài khoản và điểm để biết lý do.
+    if (user.reputation <= 0 && user.role !== "ADMIN" && !isLockedUserAllowedPath(req)) {
+      res.status(403).json({ success: false, code: "REPUTATION_LOCKED", message: REPUTATION_LOCKED_MESSAGE });
       return;
     }
 
@@ -92,4 +103,16 @@ export const requireRole = (...roles: string[]) => {
     }
     next();
   };
+};
+
+// Tài khoản SELLER (do admin cấp) chỉ bán và xem hàng, không mua, giữ hàng, bỏ vào giỏ hay đặt giá đấu.
+export const SELLER_CANNOT_BUY_MESSAGE =
+  "Tài khoản seller chỉ dùng để bán hàng, không thể mua hàng. Hãy dùng tài khoản người dùng thường để mua.";
+
+export const blockSellerBuying = (req: Request, res: Response, next: NextFunction): void => {
+  if (req.user?.role === "SELLER") {
+    res.status(403).json({ success: false, code: "SELLER_CANNOT_BUY", message: SELLER_CANNOT_BUY_MESSAGE });
+    return;
+  }
+  next();
 };

@@ -1,3 +1,4 @@
+import fs from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
 import { supabase } from "../config/supabase";
@@ -9,6 +10,14 @@ export type SupabaseUploadResult = {
   path: string;
   publicUrl: string | null;
 };
+
+const isSupabaseConfigured = () =>
+  Boolean(process.env.SUPABASE_URL && (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY));
+
+// Chưa cấu hình Supabase thì khi chạy dev lưu ảnh vào thư mục server/uploads (phục vụ ở /uploads/product-images).
+// Production vẫn bắt buộc cấu hình Supabase.
+const canUseLocalStorage = () => process.env.NODE_ENV !== "production" && !isSupabaseConfigured();
+export const LOCAL_UPLOAD_ROOT = path.join(process.cwd(), "uploads");
 
 const assertSupabaseConfigured = () => {
   const secretKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -34,11 +43,20 @@ export const uploadToSupabase = async (
   bucket: StorageBucket,
   folder: string
 ): Promise<SupabaseUploadResult> => {
-  assertSupabaseConfigured();
-
   const normalizedFolder = normalizeFolder(folder);
   const filename = `${randomUUID()}${extensionFromOriginalName(file.originalname, file.mimetype)}`;
   const objectPath = normalizedFolder ? `${normalizedFolder}/${filename}` : filename;
+
+  if (canUseLocalStorage()) {
+    console.warn("[STORAGE] Chưa cấu hình Supabase, lưu ảnh vào thư mục uploads (chỉ dùng khi chạy dev).");
+    const target = path.join(LOCAL_UPLOAD_ROOT, bucket, objectPath);
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    await fs.promises.writeFile(target, file.buffer);
+    const localUrl = `/uploads/${bucket}/${objectPath}`;
+    return { path: localUrl, publicUrl: bucket === "product-images" ? localUrl : null };
+  }
+
+  assertSupabaseConfigured();
 
   const { error } = await supabase.storage.from(bucket).upload(objectPath, file.buffer, {
     contentType: file.mimetype,
@@ -88,6 +106,7 @@ export const removeSupabaseObjects = async (bucket: StorageBucket, paths: string
   if (cleanPaths.length === 0) return;
 
   try {
+    if (canUseLocalStorage()) return;
     assertSupabaseConfigured();
     const { error } = await supabase.storage.from(bucket).remove(cleanPaths);
     if (error) {

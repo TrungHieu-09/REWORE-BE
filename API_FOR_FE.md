@@ -287,8 +287,6 @@ Response:
     "totalBids": 0,
     "isVerified": false,
     "sellerStatus": "NONE",
-    "sellerSubscriptionPlan": "FREE",
-    "sellerSubscriptionExpiresAt": null,
     "createdAt": "2026-09-05T00:00:00.000Z"
   }
 }
@@ -306,6 +304,14 @@ Response:
   "message": "Dang xuat thanh cong. Vui long xoa token phia client."
 }
 ```
+
+### Quen mat khau (3 buoc, dung ma OTP)
+
+1. `POST /api/auth/forgot-password` — body `{ "email": "..." }`. Gui ma 6 so (het han sau 5 phut) ve email. Luon tra `200` chung de khong lo email nao da dang ky; `429` kem `retryAfter` (giay) neu bam gui lai qua som (cooldown 60s).
+2. `POST /api/auth/verify-reset-otp` — body `{ "email": "...", "otp": "123456" }`. Dung ma thi tra `{ "success": true, "resetToken": "..." }` (hieu luc 10 phut). Sai/het han tra `400` `Invalid or expired code`; sai 5 lan thi ma bi khoa.
+3. `POST /api/auth/reset-password` — body `{ "token": "<resetToken>", "password": "..." }` (>= 8 ky tu). `resetToken` ky bang hash mat khau cu nen chi dung duoc 1 lan.
+
+Local dev chua cau hinh SMTP: ma OTP in ra console server voi prefix `[DEV OTP]`.
 
 ## Users
 
@@ -378,6 +384,25 @@ Body, tat ca field optional:
   "avatar": "https://example.com/avatar.png"
 }
 ```
+
+`bio`, `phone`, `address`, `avatar` gui `null` hoac chuoi rong de xoa. `name` toi thieu 2 ky tu, `bio` toi da 300 ky tu.
+
+### Duyet mon do truoc khi len cua hang
+
+Nguoi dung thuong (role `BUYER`) bam Ban do tai `/sell`: `POST /api/products` tao mon voi `status = PENDING_REVIEW`, shop tu tao o lan dang dau tien, role van la `BUYER`. Seller do admin cap (role `SELLER`) va admin dang thang `ACTIVE`.
+- Mon `PENDING_REVIEW` / `REJECTED` / `HIDDEN` chi chu shop va admin xem duoc (`GET /api/products/:id` tra `404` cho nguoi khac), khong co trong danh sach cong khai, khong mua duoc.
+- Admin: `GET /api/admin/products?status=PENDING_REVIEW`, `PATCH /api/admin/products/:id/approve`, `PATCH /api/admin/products/:id/reject` body `{ reason }` (luu o `reviewNote`).
+- Nguoi ban thuong sua noi dung mon da duyet (khong chi doi gia) thi quay lai `PENDING_REVIEW`.
+- Nguoi ban thuong dung chung cac API `orders?role=seller`, `PATCH orders/:id/status`, `seller/profile`, `seller/stats` voi seller do admin cap.
+- Chua cau hinh Supabase thi khi chay dev anh luu o `server/uploads` va phuc vu tai `/uploads/product-images/...`.
+
+### `POST /api/users/me/avatar`
+
+Auth required. `multipart/form-data`, field `avatar` (JPG/PNG/WEBP, toi da 5MB). Tra ve user da cap nhat. Chua co anh thi client hien chu cai dau cua ten.
+
+### `DELETE /api/users/me/avatar`
+
+Auth required. Xoa anh dai dien cua chinh minh (`avatar = null`).
 
 ### `DELETE /api/users/:id`
 
@@ -514,6 +539,10 @@ Neu FE upload file anh san pham moi, gui `multipart/form-data`:
 
 File anh san pham gioi han JPG/PNG/WEBP, toi da 5MB/file. Backend upload vao bucket public `product-images` va luu public URL day du vao `Product.images`.
 
+Phi san: nguoi mua chuyen khoan cho san, san giu tien. Khi don **hoan tat** (`COMPLETED`), san tru `PLATFORM_FEE_PERCENT`% (mac dinh 5%) tren gia hang (`totalPrice`, khong tinh `shippingFee`) roi chuyen phan con lai cho seller. Seller khong phai nap hay tra tien truoc; dang san pham khong mat phi, khong con goi Free/Premium.
+
+Phi duoc chot luc tao don (ca don mua ngay lan don tu dau gia) va luu tren `Order`: `platformFeeRate`, `platformFeeAmount`, `sellerPayoutAmount`. `payoutPaidAt` co gia tri khi admin da chuyen khoan cho seller (don cu truoc khi co phi se `null`, backend tinh bu luc admin chuyen tien).
+
 Luu y: `availabilityStatus` khong nam trong body tao/sua san pham. Backend tu set mac dinh `available`; cac tinh nang Giu Hang/San Drop sau nay moi cap nhat field nay.
 
 Luu y hien thi seller: cac response san pham public se tra `seller.name` la ten hien thi public. Neu seller da duoc approve va co shop, `seller.name = seller.shopName`; ten account goc nam trong `seller.accountName`.
@@ -618,22 +647,7 @@ Validate:
 - `startTime`, `endTime`: ISO datetime
 - `endTime` phai sau `startTime`
 
-Seller phai co goi `PREMIUM` dang active de mo dau gia. `ADMIN` duoc bypass dieu kien nay de test/ho tro van hanh.
-
-Response `403` neu seller chua co goi Premium:
-
-```json
-{
-  "success": false,
-  "message": "Cần đăng ký gói PREMIUM để mở đấu giá. Gói hiện tại của bạn: FREE.",
-  "currentPlan": "FREE",
-  "requiredPlan": "PREMIUM",
-  "subscriptionActive": false,
-  "subscriptionExpiresAt": null
-}
-```
-
-Sau khi tao auction, backend update product status thanh `AUCTION`.
+Seller mo dau gia tu san pham da dang cua minh (khong can goi dac biet). Sau khi tao auction, backend update product status thanh `AUCTION`.
 
 ### `PATCH /api/auctions/:id/cancel`
 
@@ -862,8 +876,6 @@ type User = {
   totalBids: number;
   isVerified: boolean;
   sellerStatus?: "NONE" | "PENDING" | "APPROVED" | "REJECTED" | "SUSPENDED";
-  sellerSubscriptionPlan?: "FREE" | "PREMIUM";
-  sellerSubscriptionExpiresAt?: string | null;
   createdAt: string;
   updatedAt?: string;
 };
@@ -995,181 +1007,96 @@ type WishlistItem = {
 
 ## Seller Application API
 
-### GET /api/seller/auction-eligibility
+### GET /api/seller/reports
 
-Auth required. Seller da duoc approve hoac admin. FE dung endpoint nay de hien thi trang thai mo khoa tinh nang dau gia.
+Chu shop (seller) hoac admin. Bao cao doanh thu tren cac don **da hoan tat** (`COMPLETED`), nhom theo thang dat hang. Query `months` (1-12, mac dinh 6).
 
-Response `200`:
+Response `data`:
 
-```json
-{
-  "success": true,
-  "eligible": false,
-  "requiredPlan": "PREMIUM",
-  "currentPlan": "FREE",
-  "subscriptionActive": false,
-  "subscriptionExpiresAt": null
-}
-```
+- `totals`: `{ orders, gross, fee, net, paidOut, pendingPayout }` — doanh thu gia hang, phi san, tien seller nhan, tien admin da chuyen / dang cho chuyen.
+- `monthly`: `[{ month: "2026-11", orders, gross, fee, net }]` (du cac thang, thang khong co don = 0).
+- `topProducts`: toi da 5 san pham co doanh thu cao nhat.
+- `recentSettled`: 20 don hoan tat gan nhat kem `platformFeeAmount`, `sellerPayoutAmount`, `payoutPaidAt` de doi soat.
 
-Neu user chua phai seller approved, response `403` giong cac API ban hang:
+### GET /api/seller/stats
 
-```json
-{
-  "success": false,
-  "message": "Seller profile must be approved before selling",
-  "requiresSellerApproval": true,
-  "sellerStatus": "NONE"
-}
-```
+Chu shop (seller) hoac admin. Thong ke cho seller dashboard.
 
-### GET /api/seller/application
-
-Auth required. Lay ho so seller hien tai cua user dang dang nhap.
-
-### POST /api/seller/application
-
-Auth required. Submit ho so seller bang `multipart/form-data`; KHONG gui JSON/base64/blob URL cho anh CCCD.
-
-Text fields:
-
-| Field | Type | Required | Ghi chu |
-| --- | --- | --- | --- |
-| `shopName` | string | yes | Ten shop hien thi cong khai |
-| `legalName` | string | yes | Ho ten that, dung de doi chieu CCCD/ngan hang |
-| `phone` | string | yes | SDT lien he |
-| `pickupAddress` | string | yes | Dia chi lay hang/giao dich |
-| `bankName` | string | no | Ten ngan hang |
-| `bankAccountNumber` | string | yes | So tai khoan |
-| `bankAccountHolder` | string | yes | Phai trung `legalName` sau khi normalize dau/cach |
-| `vietQr` | string | no | URL/ref VietQR neu FE co |
-| `sellingDescription` | string | no | Mo ta loai do se ban |
-| `acceptedSellerTerms` | string | yes | Gui `"true"` |
-
-File fields:
-
-| Field | Required | Gioi han |
-| --- | --- | --- |
-| `idCardFrontImage` | yes | JPG/PNG/WEBP, toi da 5MB |
-| `idCardBackImage` | yes | JPG/PNG/WEBP, toi da 5MB |
-| `selfieImage` | no | JPG/PNG/WEBP, toi da 5MB |
-
-Response thanh cong `201`:
-
-```json
-{
-  "success": true,
-  "message": "Seller application submitted and pending verification",
-  "sellerStatus": "PENDING",
-  "application": {
-    "id": "sellerProfileId",
-    "idCardFrontUrl": "seller-applications/front.png",
-    "idCardBackUrl": "seller-applications/back.png",
-    "selfieUrl": "seller-applications/selfie.png",
-    "status": "PENDING"
-  }
-}
-```
-
-Bucket `id-cards` la private, nen response submit seller va DB chi luu path trong bucket. FE buyer khong hien thi truc tiep anh CCCD tu response nay.
-
-Admin xem chi tiet seller qua `GET /api/admin/sellers/:id` se nhan signed URL song 5 phut:
+Response:
 
 ```json
 {
   "success": true,
   "data": {
-    "id": "sellerProfileId",
-    "idCardFrontUrl": "https://...supabase.co/storage/v1/object/sign/id-cards/seller-applications/front.png?...",
-    "idCardBackUrl": "https://...signed...",
-    "selfieUrl": "https://...signed..."
+    "products": { "total": 12, "byStatus": { "ACTIVE": 8, "SOLD": 4 } },
+    "orders": { "total": 6, "byStatus": { "PENDING": 2, "COMPLETED": 4 } },
+    "revenue": { "total": 1500000, "thisMonth": 400000 },
+    "platformFees": { "rate": 5, "total": 50000 },
+    "payout": { "net": 950000, "pending": 380000 },
+    "liveAuctions": 1,
+    "recentOrders": []
   }
 }
 ```
 
-FE admin khong nen cache signed URL qua lau. Neu anh het han khi drawer mo lau, goi lai `GET /api/admin/sellers/:id` de lay signed URL moi.
+`platformFees.total`: tong phi da tru tren don `COMPLETED`. `payout.net`: tong tien seller nhan sau phi; `payout.pending`: phan chua duoc admin chuyen khoan.
+
+Doanh thu tinh tu don co status `PAID`, `SHIPPED`, `DELIVERED`, `COMPLETED`.
+
+Inventory cua seller: dung `GET /api/products?sellerId=<id>` (seller xem duoc ca san pham HIDDEN/SOLD). Don hang cua seller: `GET /api/orders?role=seller`.
+
+
+### Diem uy tin va mo ban hang (ai cung ban duoc)
+
+Moi tai khoan bat dau o **80 diem**. Diem do server tinh va ghi lai o bang `reputation_events` (idempotent theo don).
+
+| Su kien | Diem |
+|---|---|
+| Nguoi mua khong thanh toan, don bi tu huy sau `UNPAID_ORDER_HOURS` (24h). Don da upload bill thi khong tu huy | -10 |
+| Thang dau gia nhung khong thanh toan | -15 |
+| Nguoi ban huy don da thanh toan (admin se hoan tien) | -10 |
+| Nguoi ban khong giao hang qua `SHIP_DEADLINE_DAYS` (3 ngay) ke tu khi don duoc thanh toan | -10 |
+| Giu hang het gio ma khong mua | -5 |
+| Don hoan tat (`COMPLETED`) — cong cho ca nguoi mua va nguoi ban, toi da 100 | +2 |
+| Admin dieu chinh thu cong (`POST /api/admin/users/:id/reputation`, bat buoc ghi ly do) | tuy y |
+
+Nguong (cau hinh bang env, xem `.env.example`): dang ban / mo dau gia can `>= REPUTATION_MIN_TO_SELL` (60); tu `REPUTATION_MIN_TO_BUY` (40) tro len mua, giu hang, dat gia binh thuong. Duoi 40: van mua duoc nhung khong giu hang, khong dat gia dau gia, chi co mot don cho thanh toan cung luc (`403` kem message). Diem ve 0: khoa toan bo, moi API tra `403` voi `code: "REPUTATION_LOCKED"`, tru `GET /api/auth/me` va `GET /api/auth/reputation`; chi admin mo lai bang chinh diem.
+
+Mo ban: khong con duyet seller. `POST /api/products` dung cho **moi user da xac thuc email** (khong bi khoa ban, du diem): shop (`SellerProfile`) tu tao o lan dang dau tien va role chuyen thanh `SELLER` (FE nen goi `GET /api/auth/me` lai). Nguoi ban moi (chua co don hoan tat) duoc dang toi da `NEW_SELLER_LISTING_LIMIT` (5) san pham; vuot qua tra `403` kem `requiresFirstSale: true`. Admin van co the khoa/mo ban hang qua `PATCH /api/admin/users/:id/role` (`BUYER` = khoa ban hang, `SELLER` = mo shop ho).
+
+### Giu hang (hold) va tin nhan
+
+**Giu hang** (`/api/holds`, can dang nhap): giu rieng mot mon do doc ban trong `HOLD_DURATION_MINUTES` (15) phut de nhan tin chot don va dat mua.
+- `POST /api/holds` `{ productId }`: can diem >= `HOLD_MIN_REPUTATION` (70), toi da `HOLD_MAX_ACTIVE` (3) mon cung luc, khong giu duoc hang cua chinh minh. San pham chuyen `availabilityStatus = "held"` nen nguoi khac khong giu/mua duoc (`409`, `reason: "HELD_BY_OTHER"`). Cac `reason` loi khac: `LOW_REPUTATION`, `LIMIT_EXCEEDED`, `ALREADY_HELD`.
+- `GET /api/holds/my`: cac luot giu dang hieu luc kem `meta { maxActive, durationMinutes, minReputation }`.
+- `DELETE /api/holds/:id`: huy giu, mo lai san pham, **khong** bi tru diem.
+- Het gio ma chua mua: server tu mo lai san pham (job chay moi 60s) va tru **-5** diem (`HOLD_EXPIRED`).
+- Nguoi dang giu goi `POST /api/orders` de mua mon da giu (luot giu chuyen `CONVERTED`). `GET /api/products/:id` tra them `hold: { expiresAt, heldByMe } | null`.
+
+**Tin nhan** (`/api/conversations`, can dang nhap): chat giua nguoi mua va shop, co the gan voi san pham. Web thang do moi vai giay (khong dung websocket).
+- `POST /api/conversations` `{ sellerId, productId? }`: mo hoac tai su dung cuoc tro chuyen (`201` moi, `200` da co).
+- `GET /api/conversations`: danh sach (moi nhat truoc) kem tin cuoi, san pham, `unread`.
+- `GET /api/conversations/unread-count`: `{ unread }` cho huy hieu tren menu.
+- `GET /api/conversations/:id/messages?after=<ISO>`: tin nhan cu den moi; mo cuoc tro chuyen coi nhu da doc; `after` chi lay tin moi.
+- `POST /api/conversations/:id/messages` `{ body }` (toi da 1000 ky tu; toi da 8 tin / 10 giay, vuot qua tra `429`).
+- Chi hai ben tham gia moi doc/gui duoc (`404` voi nguoi khac). Khong nhan tin duoc cho tai khoan bi khoa.
+
+- `GET /api/auth/reputation`: `{ score, minToSell, minToBuy, newSellerListingLimit, rules, events[20] }`.
+- `GET /api/orders/payment-info`: tai khoan chung cua san de nguoi mua chuyen khoan (`PLATFORM_BANK_NAME`, `PLATFORM_BANK_ACCOUNT_NUMBER`, `PLATFORM_BANK_ACCOUNT_NAME`); `configured=false` neu chua dien. Noi dung chuyen khoan: `RW-<8 ky tu cuoi ma don, viet hoa>`.
+- Nguoi ban co the huy don o trang thai `PENDING`/`CONFIRMED`/`PAID` (`PATCH /api/orders/:id/status` `CANCELLED`). Don da thanh toan bi huy: admin hoan tien bang `POST /api/admin/orders/:id/refund`.
+- Nguoi mua bam "da nhan hang" phai gui `COMPLETED` thi don moi hoan tat (tinh phi, cong diem, cho phep chuyen tien cho seller).
+- Admin chi chuyen tien cho seller (`POST /api/admin/orders/:id/payout`) khi seller da dien ngan hang, so tai khoan, ten chu tai khoan o `PUT /api/seller/profile` (neu thieu: `409` + `missingBankInfo: true`).
 
 ## Luu y quan trong cho FE
 
 - Flow register hien tai bat buoc verify OTP truoc khi login. User chua verify se bi xoa sau 6 phut neu khong xac thuc OTP, de email co the dang ky lai. Neu chua cau hinh SMTP, BE se tra `500` voi message `Unable to send OTP email`; local dev van in OTP ra console voi prefix `[DEV OTP]` de debug. Production can cau hinh `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `SMTP_SECURE`.
-- Backend upload anh CCCD/selfie cho seller application len Supabase Storage bucket private `id-cards`; admin detail tra signed URL 5 phut. Backend upload anh san pham len bucket public `product-images` va luu public URL vao `Product.images`.
+- Backend upload anh san pham len bucket public `product-images` va luu public URL vao `Product.images`.
 - Backend da co API buyer mua ngay (`POST /api/orders`) cho san pham 2hand quantity=1. Thanh toan van la chuyen khoan/VietQR thu cong, admin xac nhan payment sau.
 - Hien tai backend chua co API ket thuc auction tu dong, chon winner, hay tao order tu auction winner.
 - Hien tai backend chua co route cho review du model Prisma co bang `Review`.
-- Role user mac dinh khi register la `BUYER`; user chi thanh `SELLER` sau khi admin approve seller application.
-- Seller gói `FREE` chỉ được tạo tối đa 10 sản phẩm/tháng. Khi quá giới hạn, `POST /api/products` trả `403` với `requiresPremium: true`. Seller gói `PREMIUM` được đăng không giới hạn và được tạo auction.
+- Role user mac dinh khi register la `BUYER`; chuyen thanh `SELLER` tu dong khi dang san pham dau tien (hoac khi admin mo shop ho).
+- Phi san 5% (`PLATFORM_FEE_PERCENT`) duoc tru vao tien thanh toan cho seller khi don hoan tat; seller khong tra truoc, khong con goi Premium.
 - Nen uu tien dung Swagger JSON `/api-docs.json` neu FE muon generate client tu OpenAPI, nhung docs nay da ghi them cac side effect/constraint trong code.
-
-## Seller Premium Package API
-
-### GET /api/seller/subscription
-
-Auth required. Seller đã approved.
-
-```json
-{
-  "success": true,
-  "data": {
-    "plan": "FREE",
-    "subscriptionExpiresAt": null,
-    "monthlyFreeProductLimit": 10,
-    "premiumMonthlyPrice": 75000,
-    "pendingRequest": null
-  }
-}
-```
-
-### POST /api/seller/subscription-requests
-
-Auth required. Seller gửi yêu cầu đăng ký Premium sau khi chuyển khoản thủ công.
-
-Body:
-
-```json
-{
-  "plan": "PREMIUM",
-  "durationMonths": 1,
-  "paymentReference": "REWORE PREMIUM SHOPABC",
-  "note": "Đã chuyển khoản"
-}
-```
-
-Response `201`:
-
-```json
-{
-  "success": true,
-  "message": "Premium request submitted",
-  "data": {
-    "id": "requestId",
-    "plan": "PREMIUM",
-    "durationMonths": 1,
-    "amount": 75000,
-    "status": "PENDING"
-  }
-}
-```
-
-Nếu đã có request pending, trả `409`.
-
-### GET /api/seller/subscription-requests
-
-Auth required. Trả tối đa 20 yêu cầu gần nhất của seller.
-
-## Product Limit Response
-
-`POST /api/products` khi seller Free đã đủ 10 sản phẩm trong tháng:
-
-```json
-{
-  "success": false,
-  "message": "Gói Free được đăng tối đa 10 sản phẩm mỗi tháng. Nâng cấp Premium để đăng không giới hạn.",
-  "requiresPremium": true,
-  "currentPlan": "FREE",
-  "monthlyLimit": 10,
-  "usedThisMonth": 10
-}
-```
 
 ## Cart And Buy Now Flow
 
@@ -1262,3 +1189,24 @@ Nếu người khác đã mua trước, trả `409`:
   "availabilityStatus": "sold"
 }
 ```
+
+## Gói Premium của seller (bắt buộc để mở phiên đấu giá)
+
+- `POST /api/auctions` trả `403 { code: "PREMIUM_REQUIRED" }` nếu seller chưa có gói Premium còn hạn.
+- `GET /api/seller/subscription` → gói hiện tại, `effectivePlan`, `expiresAt`, `durationPricing`, `pendingRequest`.
+- `POST /api/seller/subscription-requests` `{ durationMonths: 1|3|6|12 }` → tạo yêu cầu + `paymentInstruction` (VietQR, nội dung `RWPRO-xxxxxxxx`).
+- `POST /api/seller/subscription-requests/:id/confirm-payment` → kiểm tra đã nhận tiền chưa.
+- `POST /api/seller/subscription/cancel` → huỷ gói.
+- SePay webhook tự kích hoạt khi nội dung có `RWPRO-xxxxxxxx` và đủ tiền; gia hạn cộng dồn vào hạn cũ.
+- Admin: `GET /api/admin/subscription-requests`, `PATCH .../:id/approve`, `PATCH .../:id/reject` `{ reason }`.
+- `/api/auth/me` có `sellerSubscriptionPlan`, `sellerSubscriptionExpiresAt`.
+
+## Thanh toán trực tiếp cho seller và ví người bán
+
+- Mua hàng: người mua chuyển khoản thẳng vào tài khoản ngân hàng của seller. `GET /api/orders/:id/payment-info` trả ngân hàng/số TK/tên của seller + `qrUrl` VietQR + nội dung `RW-xxxxxxxx`.
+- `POST /api/orders/:id/buyer-paid` (người mua báo đã chuyển) → `buyerMarkedPaidAt`.
+- `POST /api/orders/:id/confirm-payment` (seller xác nhận đã nhận tiền) → `paymentStatus=PAID`, `status=CONFIRMED`.
+- Đơn mới không còn phí sàn theo đơn (`platformFeeAmount=0`). QR tổng của sàn chỉ dùng cho mua gói Premium (`RWPRO-`) và nạp ví (`RWTOP-`).
+- Ví: `GET /api/wallet[?amount=]` → `balance`, `transactions`, `topup` (QR + nội dung `RWTOP-xxxxxxxx`). SePay webhook tự cộng ví, mỗi giao dịch một lần.
+- Đăng bán (`POST /api/products`) trừ `PLATFORM_FEE_PERCENT`% giá từ ví. Lỗi: `402 WALLET_INSUFFICIENT` (ví không đủ), `400 BANK_INFO_REQUIRED` (chưa có tài khoản ngân hàng nhận tiền). Admin từ chối món → hoàn phí.
+- Tài khoản role SELLER không mua được (`403 SELLER_CANNOT_BUY`).

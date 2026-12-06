@@ -1,7 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import path from "path";
 import swaggerUi from "swagger-ui-express";
+import { LOCAL_UPLOAD_ROOT } from "./lib/supabase-storage";
 import { swaggerSpec } from "./swagger/swagger";
 
 // Routes
@@ -18,6 +20,14 @@ import adminRoutes from "./routes/admin.routes";
 import sellerRoutes from "./routes/seller.routes";
 import { startPendingRegistrationCleanupJob } from "./lib/pending-registration-cleanup";
 import { startAuctionCloserJob } from "./lib/auction-closer";
+import { startOrderMaintenanceJob } from "./lib/order-maintenance";
+import holdsRoutes from "./routes/holds.routes";
+import conversationsRoutes from "./routes/conversations.routes";
+import webhooksRoutes from "./routes/webhooks.routes";
+import storiesRoutes from "./routes/stories.routes";
+import walletRoutes from "./routes/wallet.routes";
+import notificationRoutes from "./routes/notifications.routes";
+import cronRoutes from "./routes/cron.routes";
 
 // Middleware
 import { errorHandler } from "./middleware/error.middleware";
@@ -26,9 +36,13 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 
 // ─── Core Middleware ───────────────────────────────────────────────────────────
+const allowedOrigins = (process.env.CLIENT_URL || "http://localhost:3000")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/$/, ""))
+  .filter(Boolean);
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: allowedOrigins.length === 1 ? allowedOrigins[0] : allowedOrigins,
     credentials: true,
   })
 );
@@ -41,6 +55,9 @@ if (process.env.NODE_ENV !== "production") {
     next();
   });
 }
+
+// Ảnh tải lên khi chạy dev mà chưa cấu hình Supabase (chỉ thư mục product-images được phục vụ công khai).
+app.use("/uploads/product-images", express.static(path.join(LOCAL_UPLOAD_ROOT, "product-images")));
 
 // ─── Swagger UI ────────────────────────────────────────────────────────────────
 app.use(
@@ -89,6 +106,13 @@ app.use("/api/bids", bidsRoutes);
 app.use("/api/orders", ordersRoutes);
 app.use("/api/wishlist", wishlistRoutes);
 app.use("/api/cart", cartRoutes);
+app.use("/api/holds", holdsRoutes);
+app.use("/api/webhooks", webhooksRoutes);
+app.use("/api/stories", storiesRoutes);
+app.use("/api/wallet", walletRoutes);
+app.use("/api/notifications", notificationRoutes);
+app.use("/api/cron", cronRoutes);
+app.use("/api/conversations", conversationsRoutes);
 app.use("/api/reports", reportsRoutes);
 app.use("/api/seller", sellerRoutes);
 app.use("/admin", adminRoutes);
@@ -103,12 +127,17 @@ app.use((_req, res) => {
 app.use(errorHandler);
 
 // ─── Start Server ─────────────────────────────────────────────────────────────
-startPendingRegistrationCleanupJob();
-startAuctionCloserJob();
+// Trên Vercel (serverless) không có tiến trình chạy liên tục: app được export làm handler,
+// còn việc định kỳ chạy qua GET /api/cron/tick. Chạy máy thường / Render thì listen + setInterval như cũ.
+if (!process.env.VERCEL) {
+  startPendingRegistrationCleanupJob();
+  startAuctionCloserJob();
+  startOrderMaintenanceJob();
 
-app.listen(PORT, () => {
-  console.log(`\n🚀 REWORE Server running on http://localhost:${PORT}`);
-  console.log(`📚 Swagger UI available at http://localhost:${PORT}/api-docs\n`);
-});
+  app.listen(PORT, () => {
+    console.log(`\n🚀 REWORE Server running on http://localhost:${PORT}`);
+    console.log(`📚 Swagger UI available at http://localhost:${PORT}/api-docs\n`);
+  });
+}
 
 export default app;

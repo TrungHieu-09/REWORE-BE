@@ -1,7 +1,9 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
-import { authenticate } from "../middleware/auth.middleware";
+import { AUCTION_ESCROW, depositFor, DEPOSIT_PERCENT, getLockedDeposit } from "../lib/wallet";
+import { authenticate, blockSellerBuying } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
+import { getBuyBlockMessage } from "../lib/reputation";
 
 const router = Router();
 
@@ -30,7 +32,7 @@ const placeBidSchema = z.object({
  *       400:
  *         description: Bid không hợp lệ
  */
-router.post("/", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+router.post("/", authenticate, blockSellerBuying, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = placeBidSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -39,18 +41,47 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
 
     const { auctionId, amount } = parsed.data;
 
+    const blockMessage = await getBuyBlockMessage(req.user!.userId, "bid");
+    if (blockMessage) {
+      res.status(403).json({ success: false, message: blockMessage });
+      return;
+    }
+
     const auction = await prisma.auction.findUnique({ where: { id: auctionId } });
     if (!auction) { res.status(404).json({ success: false, message: "Phiên đấu giá không tìm thấy" }); return; }
     if (auction.status !== "LIVE") { res.status(400).json({ success: false, message: "Phiên đấu giá không đang diễn ra" }); return; }
     if (auction.sellerId === req.user!.userId) { res.status(400).json({ success: false, message: "Không thể bid phiên đấu giá của chính mình" }); return; }
     if (new Date() > auction.endTime) { res.status(400).json({ success: false, message: "Phiên đấu giá đã hết thời gian" }); return; }
 
-    const minRequired = auction.currentBid + auction.minIncrement;
+    const hasBid = await prisma.bid.findFirst({ where: { auctionId }, select: { id: true } });
+    const minRequired = hasBid ? auction.currentBid + auction.minIncrement : auction.startPrice;
     if (amount < minRequired) {
       res.status(400).json({
         success: false,
-        message: `Bid tối thiểu là ${minRequired.toLocaleString("vi-VN")} đồng (hiện tại ${auction.currentBid.toLocaleString("vi-VN")} + tăng tối thiểu ${auction.minIncrement.toLocaleString("vi-VN")})`,
+        message: hasBid
+          ? `Giá tối thiểu là ${minRequired.toLocaleString("vi-VN")}₫ (giá hiện tại ${auction.currentBid.toLocaleString("vi-VN")}₫ + bước giá ${auction.minIncrement.toLocaleString("vi-VN")}₫).`
+          : `Giá đầu tiên tối thiểu bằng giá khởi điểm ${minRequired.toLocaleString("vi-VN")}₫.`,
       }); return;
+    }
+
+    // Phải có sẵn tiền cọc trong ví mới được ra giá (tránh thắng rồi bỏ không thanh toán).
+    const required = depositFor(amount);
+    const [wallet, lockedElsewhere] = await Promise.all([
+      prisma.user.findUnique({ where: { id: req.user!.userId }, select: { walletBalance: true } }),
+      getLockedDeposit(req.user!.userId, auctionId),
+    ]);
+    const available = Math.max(0, (wallet?.walletBalance ?? 0) - lockedElsewhere);
+    if (required > 0 && available < required) {
+      res.status(402).json({
+        success: false,
+        code: "AUCTION_DEPOSIT_REQUIRED",
+        message: AUCTION_ESCROW
+          ? `Cần có đủ ${required.toLocaleString("vi-VN")}₫ trong Ví của tôi để ra giá này (tiền được giữ tới khi phiên kết thúc). Số dư khả dụng của bạn: ${available.toLocaleString("vi-VN")}₫.`
+          : `Cần có sẵn tiền cọc ${DEPOSIT_PERCENT}% (${required.toLocaleString("vi-VN")}₫) trong Ví của tôi để ra giá này. Số dư khả dụng của bạn: ${available.toLocaleString("vi-VN")}₫.`,
+        required,
+        available,
+      });
+      return;
     }
 
     // Transaction: tạo bid + cập nhật current bid + đánh dấu bid cũ không winning

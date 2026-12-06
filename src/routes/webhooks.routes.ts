@@ -1,0 +1,151 @@
+import { timingSafeEqual } from "crypto";
+import { Router, Request, Response, NextFunction } from "express";
+import { prisma } from "../lib/prisma";
+import { activateSubscription } from "../lib/subscription";
+import { notify } from "../lib/notifications";
+import { completeWithdrawal, creditTopup } from "../lib/wallet";
+
+const router = Router();
+
+const safeEqual = (a: string, b: string) => {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+};
+
+/**
+ * Webhook SePay: báo biến động số dư của tài khoản sàn.
+ * Cấu hình trên SePay: URL = <public-url>/api/webhooks/sepay, kiểu chứng thực "API Key", giá trị = SEPAY_API_KEY.
+ * Nội dung chuyển khoản chứa RW-<8 ký tự cuối mã đơn>; đủ tiền thì đơn tự chuyển sang đã thanh toán.
+ * Luôn trả 200 cho giao dịch hợp lệ để SePay không gửi lại; lặp lại cùng giao dịch là vô hại.
+ */
+router.post("/sepay", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const apiKey = process.env.SEPAY_API_KEY?.trim();
+    const header = String(req.headers.authorization ?? "");
+    if (!apiKey || !safeEqual(header, `Apikey ${apiKey}`)) {
+      res.status(401).json({ success: false, message: "Unauthorized" });
+      return;
+    }
+
+    const body = req.body as { id?: number | string; referenceCode?: string; transferType?: string; transferAmount?: number; content?: string; code?: string | null; accountNumber?: string };
+    const platformAccount = process.env.PLATFORM_BANK_ACCOUNT_NUMBER?.trim();
+    if (platformAccount && body.accountNumber && body.accountNumber !== platformAccount) {
+      res.json({ success: true, message: "Ignored: other account" });
+      return;
+    }
+
+    const text = `${body.code ?? ""} ${body.content ?? ""}`;
+
+    // Tiền ra khỏi tài khoản sàn với nội dung RUT RWxxxxxxxx: tự đánh dấu yêu cầu rút tiền đã chuyển.
+    if (body.transferType === "out") {
+      const payoutMatch = /RUT\s*RW([A-Za-z0-9]{8})/i.exec(text);
+      if (!payoutMatch) {
+        res.json({ success: true, message: "Ignored: not a payout" });
+        return;
+      }
+      const pending = await prisma.walletWithdrawal.findMany({
+        where: { id: { endsWith: payoutMatch[1].toLowerCase(), mode: "insensitive" }, status: "PENDING" },
+      });
+      const paidOut = Math.round(Number(body.transferAmount ?? 0));
+      if (pending.length !== 1 || paidOut < Math.round(pending[0].amount)) {
+        res.json({ success: true, message: "Ignored: payout not found or amount mismatch" });
+        return;
+      }
+      const done = await prisma.$transaction((tx) => completeWithdrawal(tx, pending[0].id, "sepay", "Tự xác nhận khi tiền ra khỏi tài khoản sàn (SePay)"));
+      if (done) void notify({ userId: done.userId, type: "WITHDRAW_DONE", title: "Rút tiền thành công", body: `${done.amount.toLocaleString("vi-VN")} ₫ đã được chuyển về ${done.bankName}.`, link: "/seller/wallet" });
+      res.json({ success: true, message: done ? "Withdrawal completed" : "Ignored: already handled" });
+      return;
+    }
+
+    if (body.transferType !== "in") {
+      res.json({ success: true, message: "Ignored: not an incoming transfer" });
+      return;
+    }
+
+    // Tiền mua gói Premium của người bán (nội dung RWPRO-xxxxxxxx).
+    const subscriptionMatch = /RWPRO-?([A-Za-z0-9]{8})/i.exec(text);
+    if (subscriptionMatch) {
+      const suffix = subscriptionMatch[1].toLowerCase();
+      const requests = await prisma.sellerSubscriptionRequest.findMany({
+        where: { id: { endsWith: suffix, mode: "insensitive" }, status: "PENDING" },
+      });
+      if (requests.length !== 1) {
+        res.json({ success: true, message: "Ignored: subscription request not found or already handled" });
+        return;
+      }
+      const request = requests[0];
+      const paidAmount = Number(body.transferAmount ?? 0);
+      if (paidAmount < (request.amount ?? 0)) {
+        console.warn(`[sepay] subscription ${request.id} underpaid: ${paidAmount} < ${request.amount}`);
+        res.json({ success: true, message: "Ignored: amount is less than the plan price" });
+        return;
+      }
+      const activated = await prisma.$transaction((tx) => activateSubscription(tx, request.id, { note: "Tự động kích hoạt khi nhận chuyển khoản (SePay)" }));
+      res.json({ success: true, message: activated ? "Subscription activated" : "Ignored: already handled" });
+      return;
+    }
+
+    // Nạp ví người bán (nội dung RWTOP-xxxxxxxx): cộng đúng số tiền nhận được, mỗi giao dịch SePay chỉ tính một lần.
+    const topupMatch = /RWTOP-?([A-Za-z0-9]{8})/i.exec(text);
+    if (topupMatch) {
+      const users = await prisma.user.findMany({ where: { id: { endsWith: topupMatch[1].toLowerCase(), mode: "insensitive" } }, select: { id: true } });
+      const amount = Math.round(Number(body.transferAmount ?? 0));
+      if (users.length !== 1 || amount <= 0) {
+        res.json({ success: true, message: "Ignored: wallet owner not found" });
+        return;
+      }
+      const externalRef = body.id !== undefined ? `sepay:${body.id}` : body.referenceCode ? `sepay-ref:${body.referenceCode}` : undefined;
+      try {
+        await prisma.$transaction((tx) => creditTopup(tx, users[0].id, amount, externalRef, "Nạp ví qua chuyển khoản"));
+      } catch (err) {
+        if ((err as { code?: string }).code === "P2002") {
+          res.json({ success: true, message: "Ignored: duplicate transaction" });
+          return;
+        }
+        throw err;
+      }
+      void notify({ userId: users[0].id, type: "WALLET_TOPUP", title: "Nạp ví thành công", body: `+${amount.toLocaleString("vi-VN")} ₫ đã vào ví của bạn.`, link: "/seller/wallet" });
+      res.json({ success: true, message: "Wallet credited" });
+      return;
+    }
+
+    const match = /RW-?([A-Za-z0-9]{8})/i.exec(text);
+    if (!match) {
+      res.json({ success: true, message: "Ignored: no order reference" });
+      return;
+    }
+
+    const suffix = match[1].toLowerCase();
+    const candidates = await prisma.order.findMany({
+      where: { id: { endsWith: suffix, mode: "insensitive" }, status: "PENDING", paymentStatus: "UNPAID" },
+    });
+    if (candidates.length !== 1) {
+      res.json({ success: true, message: "Ignored: order not found or already handled" });
+      return;
+    }
+
+    const order = candidates[0];
+    const due = order.totalPrice + order.shippingFee;
+    const paid = Number(body.transferAmount ?? 0);
+    if (paid < due) {
+      console.warn(`[sepay] order ${order.id} underpaid: ${paid} < ${due}`);
+      res.json({ success: true, message: "Ignored: amount is less than the order total" });
+      return;
+    }
+
+    await prisma.order.update({
+      where: { id: order.id },
+      data: { paymentStatus: "PAID", paidAt: new Date(), status: "CONFIRMED" },
+    });
+    if (order.productId) {
+      await prisma.productHold.updateMany({ where: { productId: order.productId, userId: order.buyerId, status: "ACTIVE" }, data: { status: "CONVERTED" } });
+    }
+
+    res.json({ success: true, message: "Order paid", orderId: order.id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+export default router;

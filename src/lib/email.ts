@@ -4,6 +4,7 @@ interface SendOtpEmailParams {
   to: string;
   name: string;
   otp: string;
+  purpose?: "verify" | "reset";
 }
 
 interface SellerReviewEmailParams {
@@ -85,6 +86,10 @@ const getTransporter = () => {
     port: Number(portRaw),
     secure: secureRaw === "true",
     auth: { user: user!, pass: pass! },
+    // Gửi email chậm hoặc không kết nối được thì báo lỗi sớm thay vì để người dùng chờ vô hạn.
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 20_000,
   });
 };
 
@@ -104,7 +109,7 @@ const getFromAddress = (): string => {
   return `${displayName} <${emailMatch[0]}>`;
 };
 
-export const sendOtpEmail = async ({ to, name, otp }: SendOtpEmailParams): Promise<void> => {
+export const sendOtpEmail = async ({ to, name, otp, purpose = "verify" }: SendOtpEmailParams): Promise<void> => {
   const transporter = getTransporter();
 
   if (!transporter) {
@@ -133,11 +138,11 @@ export const sendOtpEmail = async ({ to, name, otp }: SendOtpEmailParams): Promi
     const info = await transporter.sendMail({
       from,
       to,
-      subject: "Your REWORE verification code",
-      text: `Hi ${name}, your REWORE verification code is ${otp}. This code expires in 5 minutes.`,
+      subject: purpose === "reset" ? "Your REWORE password reset code" : "Your REWORE verification code",
+      text: `Hi ${name}, your REWORE ${purpose === "reset" ? "password reset" : "verification"} code is ${otp}. This code expires in 5 minutes.`,
       html: `
         <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #231a11;">
-          <h2>Verify your REWORE account</h2>
+          <h2>${purpose === "reset" ? "Reset your REWORE password" : "Verify your REWORE account"}</h2>
           <p>Hi ${safeName},</p>
           <p>Your verification code is:</p>
           <p style="font-size: 28px; font-weight: 700; letter-spacing: 4px;">${otp}</p>

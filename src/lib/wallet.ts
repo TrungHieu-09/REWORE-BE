@@ -1,0 +1,156 @@
+import { Prisma } from "@prisma/client";
+import { prisma } from "./prisma";
+import { PLATFORM_FEE_PERCENT } from "./platform-fee";
+
+// Ví người bán: nạp tiền qua chuyển khoản vào tài khoản sàn (nội dung RWTOP-xxxxxxxx).
+// Mỗi món đăng bán bị trừ phí sàn (PLATFORM_FEE_PERCENT % giá) từ ví; món bị admin từ chối thì hoàn lại.
+export const TOPUP_MEMO_PREFIX = "RWTOP-";
+export const MIN_TOPUP = 10000;
+export const MIN_WITHDRAW = 50000;
+export const topupMemo = (userId: string) => `${TOPUP_MEMO_PREFIX}${userId.slice(-8).toUpperCase()}`;
+
+export const listingFeeFor = (price: number) => Math.round((price * PLATFORM_FEE_PERCENT) / 100);
+
+type Tx = Prisma.TransactionClient;
+
+const record = async (
+  tx: Tx,
+  userId: string,
+  type: "TOPUP" | "LISTING_FEE" | "LISTING_REFUND" | "WITHDRAWAL" | "WITHDRAWAL_REFUND" | "AUCTION_FORFEIT" | "AUCTION_COMPENSATION" | "AUCTION_PAYMENT" | "AUCTION_SALE",
+  delta: number,
+  extra: { refId?: string; externalRef?: string; note?: string }
+) => {
+  const user = await tx.user.update({ where: { id: userId }, data: { walletBalance: { increment: delta } }, select: { walletBalance: true } });
+  return tx.walletTransaction.create({
+    data: { userId, type, amount: delta, balanceAfter: user.walletBalance, ...extra },
+  });
+};
+
+export const creditTopup = (tx: Tx, userId: string, amount: number, externalRef: string | undefined, note: string) =>
+  record(tx, userId, "TOPUP", amount, { externalRef, note });
+
+// Trừ phí đăng bán; trả false nếu ví không đủ (không trừ gì).
+export const chargeListingFee = async (tx: Tx, userId: string, productId: string, fee: number, title: string) => {
+  if (fee <= 0) return true;
+  const result = await tx.user.updateMany({ where: { id: userId, walletBalance: { gte: fee } }, data: { walletBalance: { decrement: fee } } });
+  if (result.count !== 1) return false;
+  const user = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { walletBalance: true } });
+  await tx.walletTransaction.create({
+    data: { userId, type: "LISTING_FEE", amount: -fee, balanceAfter: user.walletBalance, refId: productId, note: `Phí sàn ${PLATFORM_FEE_PERCENT}% đăng "${title}"` },
+  });
+  return true;
+};
+
+// Hoàn phí khi món bị từ chối; chỉ hoàn một lần cho mỗi món.
+export const refundListingFee = async (tx: Tx, productId: string, title: string) => {
+  const fee = await tx.walletTransaction.findFirst({ where: { refId: productId, type: "LISTING_FEE" } });
+  if (!fee) return 0;
+  const refunded = await tx.walletTransaction.findFirst({ where: { refId: productId, type: "LISTING_REFUND" } });
+  if (refunded) return 0;
+  const amount = Math.abs(fee.amount);
+  await record(tx, fee.userId, "LISTING_REFUND", amount, { refId: productId, note: `Hoàn phí sàn vì "${title}" bị từ chối` });
+  return amount;
+};
+
+// Cọc đấu giá: muốn ra giá phải có sẵn trong ví ít nhất DEPOSIT_PERCENT % giá đó. Thắng mà không thanh toán thì mất cọc.
+// Chế độ giữ tiền (mặc định bật): ra giá là tiền nằm lại trong ví đến khi phiên kết thúc; thắng thì chuyển cho người bán, thua thì tự nhả.
+// Tắt bằng AUCTION_ESCROW=false; khi đó dùng cọc AUCTION_DEPOSIT_PERCENT % (0 = không cọc).
+export const AUCTION_ESCROW = process.env.AUCTION_ESCROW !== "false";
+export const DEPOSIT_PERCENT = AUCTION_ESCROW ? 100 : Number(process.env.AUCTION_DEPOSIT_PERCENT) > 0 ? Number(process.env.AUCTION_DEPOSIT_PERCENT) : 0;
+export const MIN_DEPOSIT = 10000;
+export const depositFor = (amount: number) => (AUCTION_ESCROW ? Math.round(amount) : DEPOSIT_PERCENT > 0 ? Math.max(MIN_DEPOSIT, Math.round((amount * DEPOSIT_PERCENT) / 100)) : 0);
+
+// Tiền cọc đang bị giữ: các giá đang dẫn đầu ở phiên còn diễn ra + đơn đấu giá thắng chưa thanh toán.
+export const getLockedDeposit = async (userId: string, excludeAuctionId?: string) => {
+  const [leading, unpaid] = await Promise.all([
+    prisma.bid.findMany({
+      where: { bidderId: userId, isWinning: true, auction: { status: "LIVE", ...(excludeAuctionId ? { id: { not: excludeAuctionId } } : {}) } },
+      select: { amount: true },
+    }),
+    prisma.order.findMany({
+      where: { buyerId: userId, auctionId: { not: null }, status: "PENDING", paymentStatus: "UNPAID" },
+      select: { totalPrice: true },
+    }),
+  ]);
+  return leading.reduce((sum, bid) => sum + depositFor(bid.amount), 0) + unpaid.reduce((sum, order) => sum + depositFor(order.totalPrice), 0);
+};
+
+export const getWalletSummary = async (userId: string, take = 30) => {
+  const [user, transactions, locked] = await Promise.all([
+    prisma.user.findUnique({ where: { id: userId }, select: { walletBalance: true } }),
+    prisma.walletTransaction.findMany({ where: { userId }, orderBy: { createdAt: "desc" }, take }),
+    getLockedDeposit(userId),
+  ]);
+  const balance = user?.walletBalance ?? 0;
+  return { balance, locked, available: Math.max(0, balance - locked), transactions };
+};
+
+// Người thắng đấu giá không thanh toán: trừ cọc từ ví người thắng (tối đa số dư đang có) và bồi thường cho người bán.
+export const forfeitAuctionDeposit = async (tx: Tx, input: { buyerId: string; sellerId: string; orderId: string; price: number }) => {
+  const deposit = depositFor(input.price);
+  const buyer = await tx.user.findUnique({ where: { id: input.buyerId }, select: { walletBalance: true } });
+  const taken = Math.min(deposit, Math.max(0, buyer?.walletBalance ?? 0));
+  if (taken <= 0) return 0;
+  await record(tx, input.buyerId, "AUCTION_FORFEIT", -taken, { refId: input.orderId, note: "Mất cọc vì thắng đấu giá nhưng không thanh toán" });
+  await record(tx, input.sellerId, "AUCTION_COMPENSATION", taken, { refId: input.orderId, note: "Bồi thường vì người thắng đấu giá không thanh toán" });
+  return taken;
+};
+
+// Rút tiền: trừ ví ngay và tạo yêu cầu chờ admin chuyển khoản; trả về null nếu ví không đủ.
+export const createWithdrawal = async (
+  userId: string,
+  amount: number,
+  bank: { bankName: string; accountNumber: string; accountName: string }
+) =>
+  prisma.$transaction(async (tx) => {
+    const debited = await tx.user.updateMany({ where: { id: userId, walletBalance: { gte: amount } }, data: { walletBalance: { decrement: amount } } });
+    if (debited.count !== 1) return null;
+    const withdrawal = await tx.walletWithdrawal.create({ data: { userId, amount, ...bank } });
+    const user = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { walletBalance: true } });
+    await tx.walletTransaction.create({
+      data: { userId, type: "WITHDRAWAL", amount: -amount, balanceAfter: user.walletBalance, refId: withdrawal.id, note: `Rút về ${bank.bankName} ${bank.accountNumber}` },
+    });
+    return withdrawal;
+  });
+
+export const rejectWithdrawal = async (tx: Tx, id: string, adminId: string, reason: string) => {
+  const found = await tx.walletWithdrawal.updateMany({
+    where: { id, status: "PENDING" },
+    data: { status: "REJECTED", note: reason, processedBy: adminId, processedAt: new Date() },
+  });
+  if (found.count !== 1) return null;
+  const withdrawal = await tx.walletWithdrawal.findUniqueOrThrow({ where: { id } });
+  await record(tx, withdrawal.userId, "WITHDRAWAL_REFUND", withdrawal.amount, { refId: id, note: `Hoàn tiền yêu cầu rút bị từ chối: ${reason}` });
+  return withdrawal;
+};
+
+export const completeWithdrawal = async (tx: Tx, id: string, adminId: string, note?: string) => {
+  const found = await tx.walletWithdrawal.updateMany({
+    where: { id, status: "PENDING" },
+    data: { status: "COMPLETED", note: note ?? null, processedBy: adminId, processedAt: new Date() },
+  });
+  return found.count === 1 ? tx.walletWithdrawal.findUniqueOrThrow({ where: { id } }) : null;
+};
+
+// Kết thúc phiên: chuyển tiền người thắng sang ví người bán. Trả true nếu đã thanh toán xong (đơn ở trạng thái đã thanh toán).
+export const settleAuctionPayment = async (tx: Tx, input: { buyerId: string; sellerId: string; auctionId: string; amount: number; title: string }) => {
+  if (!AUCTION_ESCROW || input.amount <= 0) return false;
+  const debited = await tx.user.updateMany({ where: { id: input.buyerId, walletBalance: { gte: input.amount } }, data: { walletBalance: { decrement: input.amount } } });
+  if (debited.count !== 1) return false;
+  const buyer = await tx.user.findUniqueOrThrow({ where: { id: input.buyerId }, select: { walletBalance: true } });
+  await tx.walletTransaction.create({
+    data: { userId: input.buyerId, type: "AUCTION_PAYMENT", amount: -input.amount, balanceAfter: buyer.walletBalance, refId: input.auctionId, note: `Thắng đấu giá "${input.title}"` },
+  });
+  await record(tx, input.sellerId, "AUCTION_SALE", input.amount, { refId: input.auctionId, note: `Bán đấu giá "${input.title}"` });
+  return true;
+};
+
+export const paidOrderFields = (amount: number) => ({
+  platformFeeRate: 0,
+  platformFeeAmount: 0,
+  sellerPayoutAmount: amount,
+  payoutPaidAt: new Date(),
+  paymentStatus: "PAID" as const,
+  status: "CONFIRMED" as const,
+  paidAt: new Date(),
+});

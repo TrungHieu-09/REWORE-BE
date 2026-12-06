@@ -1,10 +1,13 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
+const AUCTION_MAX_HOURS = Number(process.env.AUCTION_MAX_HOURS) > 0 ? Number(process.env.AUCTION_MAX_HOURS) : 3;
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { formatProductSeller, formatPublicSeller, publicSellerSelect } from "../lib/public-seller";
-import { getAuctionEligibility } from "../lib/auction-eligibility";
-import { getSellerAccessContext } from "../lib/seller-staff";
+import { ensureSellerForListing, getSellerAccessContext } from "../lib/seller-access";
+import { notify } from "../lib/notifications";
+import { paidOrderFields, settleAuctionPayment } from "../lib/wallet";
+import { countMonthlyAuctions, hasPremiumForAuction, PREMIUM_MONTHLY_AUCTION_LIMIT, PREMIUM_REQUIRED_MESSAGE } from "../lib/subscription";
 
 const router = Router();
 
@@ -28,8 +31,9 @@ const formatAuctionSeller = <T extends { product?: Parameters<typeof formatProdu
   seller: formatPublicSeller(auction.seller),
 });
 
-const finalizeAuction = async (auctionId: string) =>
-  prisma.$transaction(async (tx) => {
+const finalizeAuction = async (auctionId: string) => {
+  let settled: { buyerId: string; sellerId: string; amount: number; title: string } | null = null;
+  const result = await prisma.$transaction(async (tx) => {
     const auction = await tx.auction.findUnique({
       where: { id: auctionId },
       include: { product: true },
@@ -60,6 +64,13 @@ const finalizeAuction = async (auctionId: string) =>
       data: { status: "SOLD", availabilityStatus: "sold" },
     });
 
+    // Tiền ra giá nằm sẵn trong ví người thắng: chuyển luôn sang ví người bán, đơn ở trạng thái đã thanh toán.
+    const existingOrder = await tx.order.findUnique({ where: { auctionId }, select: { id: true } });
+    const paid = existingOrder
+      ? false
+      : await settleAuctionPayment(tx, { buyerId: winningBid.bidderId, sellerId: auction.sellerId, auctionId, amount: winningBid.amount, title: auction.product?.title ?? "sản phẩm" });
+    if (paid) settled = { buyerId: winningBid.bidderId, sellerId: auction.sellerId, amount: winningBid.amount, title: auction.product?.title ?? "sản phẩm" };
+
     await tx.order.upsert({
       where: { auctionId },
       update: {},
@@ -70,8 +81,7 @@ const finalizeAuction = async (auctionId: string) =>
         auctionId,
         totalPrice: winningBid.amount,
         shippingFee: 0,
-        paymentStatus: "UNPAID",
-        status: "PENDING",
+        ...(paid ? paidOrderFields(winningBid.amount) : { paymentStatus: "UNPAID" as const, status: "PENDING" as const }),
       },
     });
 
@@ -80,6 +90,13 @@ const finalizeAuction = async (auctionId: string) =>
       data: { status: "ENDED", winnerId: winningBid.bidderId },
     });
   });
+  if (settled) {
+    const info = settled as { buyerId: string; sellerId: string; amount: number; title: string };
+    void notify({ userId: info.buyerId, type: "AUCTION_WON", title: "Bạn đã thắng đấu giá", body: `"${info.title}" · ${info.amount.toLocaleString("vi-VN")} ₫ đã trừ từ ví. Người bán sẽ gửi hàng.`, link: "/profile#orders" });
+    void notify({ userId: info.sellerId, type: "AUCTION_SOLD", title: "Phiên đấu giá đã bán được", body: `+${info.amount.toLocaleString("vi-VN")} ₫ vào ví. Hãy gửi hàng cho người thắng.`, link: "/seller/orders" });
+  }
+  return result;
+};
 
 const finalizeExpiredAuctions = async () => {
   const expired = await prisma.auction.findMany({
@@ -192,10 +209,30 @@ router.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
  */
 router.post("/", authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_AUCTIONS");
-    if (!sellerAccess) {
-      res.status(403).json({ success: false, message: "Không có quyền quản lý đấu giá" });
+    const sellerAccess = await ensureSellerForListing(req.user!.userId);
+    if (!sellerAccess.ok) {
+      res.status(sellerAccess.status).json({ success: false, message: sellerAccess.message, reputation: sellerAccess.reputation });
       return;
+    }
+
+    // Mở đấu giá cần gói Premium còn hạn (admin không bị giới hạn).
+    if (!sellerAccess.isAdmin && !(await hasPremiumForAuction(sellerAccess.sellerId))) {
+      res.status(403).json({ success: false, message: PREMIUM_REQUIRED_MESSAGE, code: "PREMIUM_REQUIRED" });
+      return;
+    }
+
+    if (!sellerAccess.isAdmin) {
+      const usedThisMonth = await countMonthlyAuctions(sellerAccess.sellerId);
+      if (usedThisMonth >= PREMIUM_MONTHLY_AUCTION_LIMIT) {
+        res.status(403).json({
+          success: false,
+          code: "AUCTION_LIMIT_REACHED",
+          message: `Gói Premium được mở tối đa ${PREMIUM_MONTHLY_AUCTION_LIMIT} phiên đấu giá mỗi tháng. Bạn đã dùng hết lượt tháng này.`,
+          monthlyUsed: usedThisMonth,
+          monthlyLimit: PREMIUM_MONTHLY_AUCTION_LIMIT,
+        });
+        return;
+      }
     }
 
     const parsed = createAuctionSchema.safeParse(req.body);
@@ -206,6 +243,14 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
 
     if (new Date(endTime) <= new Date(startTime)) {
       res.status(400).json({ success: false, message: "Thời gian kết thúc phải sau thời gian bắt đầu" }); return;
+    }
+
+    if (!sellerAccess.isAdmin) {
+      const hours = (new Date(endTime).getTime() - new Date(startTime).getTime()) / 3600000;
+      if (hours < 0.5 || hours > AUCTION_MAX_HOURS) {
+        res.status(400).json({ success: false, message: `Một phiên đấu giá kéo dài từ 30 phút đến ${AUCTION_MAX_HOURS} giờ.` });
+        return;
+      }
     }
 
     // Verify product belongs to this seller
@@ -224,25 +269,26 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
       return;
     }
 
-    const auctionEligibility = getAuctionEligibility(sellerAccess.sellerProfile ?? null, sellerAccess.isAdmin ? "ADMIN" : req.user!.role);
-    if (!auctionEligibility.eligible) {
-      res.status(403).json({
-        success: false,
-        message: `Cần đăng ký gói ${auctionEligibility.requiredPlan} để mở đấu giá. Gói hiện tại của bạn: ${auctionEligibility.currentPlan}.`,
-        currentPlan: auctionEligibility.currentPlan,
-        requiredPlan: auctionEligibility.requiredPlan,
-        subscriptionActive: auctionEligibility.subscriptionActive,
-        subscriptionExpiresAt: auctionEligibility.subscriptionExpiresAt,
-      });
+    const status: "LIVE" | "UPCOMING" = new Date(startTime) <= new Date() ? "LIVE" : "UPCOMING";
+
+    // Mỗi món chỉ gắn với một phiên. Phiên cũ đã huỷ hoặc kết thúc mà không ai mua thì dùng lại để đấu giá lần nữa.
+    const previous = await prisma.auction.findUnique({ where: { productId }, select: { id: true, status: true, winnerId: true } });
+    if (previous && (previous.status === "LIVE" || previous.status === "UPCOMING")) {
+      res.status(409).json({ success: false, message: "Món này đang có phiên đấu giá khác." });
+      return;
+    }
+    if (previous?.winnerId) {
+      res.status(409).json({ success: false, message: "Món này đã được bán qua đấu giá." });
       return;
     }
 
-    const status = new Date(startTime) <= new Date() ? "LIVE" : "UPCOMING";
-
-    const auction = await prisma.auction.create({
-      data: { productId, sellerId: sellerAccess.sellerId, startPrice, currentBid: startPrice, minIncrement, startTime: new Date(startTime), endTime: new Date(endTime), status },
-      include: auctionInclude,
-    });
+    const data = { productId, sellerId: sellerAccess.sellerId, startPrice, currentBid: startPrice, minIncrement, startTime: new Date(startTime), endTime: new Date(endTime), status };
+    const auction = previous
+      ? await prisma.$transaction(async (tx) => {
+          await tx.bid.deleteMany({ where: { auctionId: previous.id } });
+          return tx.auction.update({ where: { id: previous.id }, data: { ...data, winnerId: null, createdAt: new Date() }, include: auctionInclude });
+        })
+      : await prisma.auction.create({ data, include: auctionInclude });
 
     // Update product status to AUCTION
     await prisma.product.update({ where: { id: productId }, data: { status: "AUCTION", availabilityStatus: "held" } });
@@ -256,14 +302,19 @@ router.post("/:id/close", authenticate, async (req: Request, res: Response, next
     const auctionId = String(req.params.id);
     const auction = await prisma.auction.findUnique({ where: { id: auctionId } });
     if (!auction) { res.status(404).json({ success: false, message: "Phiên đấu giá không tìm thấy" }); return; }
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_AUCTIONS");
+    const sellerAccess = await getSellerAccessContext(req.user!.userId);
     if (!sellerAccess || (auction.sellerId !== sellerAccess.sellerId && !sellerAccess.isAdmin)) {
       res.status(403).json({ success: false, message: "Không có quyền kết thúc phiên đấu giá này" });
       return;
     }
-    if (auction.endTime > new Date() && !sellerAccess.isAdmin) {
-      res.status(409).json({ success: false, message: "Chưa đến thời gian kết thúc đấu giá" });
-      return;
+    // Người bán được chốt sớm khi đã có người ra giá (ưng giá rồi thì kết thúc luôn); chưa có ai ra giá thì dùng Huỷ phiên.
+    if (auction.endTime > new Date()) {
+      if (auction.status !== "LIVE") {
+        res.status(409).json({ success: false, message: "Phiên chưa bắt đầu nên chưa thể chốt" });
+        return;
+      }
+      // Có người ra giá: người dẫn đầu thắng. Chưa có ai: phiên kết thúc không người thắng, món về lại cửa hàng.
+      await prisma.auction.update({ where: { id: auctionId }, data: { endTime: new Date() } });
     }
 
     const finalized = await finalizeAuction(auctionId);
@@ -296,7 +347,7 @@ router.post("/:id/close", authenticate, async (req: Request, res: Response, next
 router.patch("/:id/cancel", authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const auctionId = String(req.params.id);
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_AUCTIONS");
+    const sellerAccess = await getSellerAccessContext(req.user!.userId);
     if (!sellerAccess) {
       res.status(403).json({ success: false, message: "Không có quyền quản lý đấu giá" });
       return;

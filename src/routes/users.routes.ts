@@ -2,15 +2,18 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
+import { uploadToSupabase } from "../lib/supabase-storage";
+import { getAvatarUploadFile, uploadAvatarImage } from "../middleware/upload.middleware";
 
 const router = Router();
 
 const updateUserSchema = z.object({
-  name: z.string().min(2).optional(),
-  bio: z.string().optional(),
-  phone: z.string().optional(),
-  address: z.string().optional(),
-  avatar: z.string().optional(),
+  name: z.string().trim().min(2, "Tên tối thiểu 2 ký tự").max(80).optional(),
+  // null hoặc chuỗi rỗng = xoá thông tin đó
+  bio: z.string().trim().max(300, "Giới thiệu tối đa 300 ký tự").nullable().optional(),
+  phone: z.string().trim().max(20, "Số điện thoại quá dài").nullable().optional(),
+  address: z.string().trim().max(300, "Địa chỉ quá dài").nullable().optional(),
+  avatar: z.string().trim().nullable().optional(),
 });
 
 const userSelect = {
@@ -128,8 +131,37 @@ router.put("/:id", authenticate, async (req: Request, res: Response, next: NextF
     if (!parsed.success) {
       res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors }); return;
     }
-    const user = await prisma.user.update({ where: { id: userId }, data: parsed.data, select: userSelect });
+    const data = Object.fromEntries(
+      Object.entries(parsed.data).map(([key, value]) => [key, value === "" ? null : value])
+    );
+    const user = await prisma.user.update({ where: { id: userId }, data, select: userSelect });
     res.json({ success: true, data: user });
+  } catch (err) { next(err); }
+});
+
+// Tải ảnh đại diện (JPG/PNG/WEBP, tối đa 5MB) cho chính mình.
+router.post("/me/avatar", authenticate, uploadAvatarImage, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const file = getAvatarUploadFile(req.files as Partial<Record<"avatar", Express.Multer.File[]>> | undefined);
+    if (!file) {
+      res.status(400).json({ success: false, message: "Vui lòng chọn ảnh đại diện" });
+      return;
+    }
+    const uploaded = await uploadToSupabase(file, "product-images", `avatars/${req.user!.userId}`);
+    const user = await prisma.user.update({
+      where: { id: req.user!.userId },
+      data: { avatar: uploaded.publicUrl || uploaded.path },
+      select: userSelect,
+    });
+    res.json({ success: true, message: "Đã cập nhật ảnh đại diện", data: user });
+  } catch (err) { next(err); }
+});
+
+// Xoá ảnh đại diện, quay về chữ cái đầu của tên.
+router.delete("/me/avatar", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = await prisma.user.update({ where: { id: req.user!.userId }, data: { avatar: null }, select: userSelect });
+    res.json({ success: true, message: "Đã xoá ảnh đại diện", data: user });
   } catch (err) { next(err); }
 });
 

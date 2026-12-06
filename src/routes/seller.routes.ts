@@ -1,313 +1,185 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
-import { getAuctionEligibility } from "../lib/auction-eligibility";
-import { canSell, getSellingUser, sellerBlockedResponse } from "../lib/seller-permissions";
-import {
-  formatSellerStaffMember,
-  getSellerAccessContext,
-  getSellerOwnerContext,
-  normalizeStaffEmail,
-  SELLER_STAFF_PERMISSIONS,
-} from "../lib/seller-staff";
-import { removeSupabaseObjects, uploadToSupabase } from "../lib/supabase-storage";
+import { getSellerAccessContext, getSellerOwnerContext } from "../lib/seller-access";
+import { calculateOrderSettlement, PLATFORM_FEE_PERCENT } from "../lib/platform-fee";
 import { authenticate } from "../middleware/auth.middleware";
 import {
-  getSellerIdentityUploadFiles,
-  SellerIdentityUploadFiles,
-  uploadSellerIdentityImages,
-} from "../middleware/upload.middleware";
-
+  durationPricing,
+  getEffectivePlan,
+  getMonthlyQuota,
+  PREMIUM_DURATIONS,
+  PREMIUM_MONTHLY_PRICE,
+  subscriptionMemo,
+} from "../lib/subscription";
 const router = Router();
-
-const sellerApplicationSchema = z.object({
-  shopName: z.string().trim().min(2, "Shop name is required"),
-  legalName: z.string().trim().min(2, "Legal name is required"),
-  phone: z.string().trim().min(6, "Phone is required"),
-  pickupAddress: z.string().trim().min(10, "Pickup address for courier pickup is required"),
-  bankName: z.string().trim().optional(),
-  bankAccountNumber: z.string().trim().min(4, "Bank account number is required"),
-  bankAccountHolder: z.string().trim().min(2, "Bank account holder is required"),
-  vietQr: z.string().trim().optional(),
-  sellingDescription: z.string().trim().optional(),
-  acceptedSellerTerms: z.preprocess((value) => value === true || value === "true", z.literal(true)),
-});
-
-const normalizeApplicationBody = (body: Record<string, unknown>) => ({
-  shopName: body.shopName ?? body.shop_name,
-  legalName: body.legalName ?? body.legal_name,
-  phone: body.phone,
-  pickupAddress: body.pickupAddress ?? body.pickup_address,
-  bankName: body.bankName ?? body.bank_name,
-  bankAccountNumber: body.bankAccountNumber ?? body.bank_account_number,
-  bankAccountHolder: body.bankAccountHolder ?? body.bank_account_holder,
-  vietQr: body.vietQr ?? body.viet_qr,
-  sellingDescription: body.sellingDescription ?? body.selling_description,
-  acceptedSellerTerms: body.acceptedSellerTerms ?? body.accepted_seller_terms,
-});
-
-const normalizeName = (value: string) =>
-  value
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-
-const sellerProfileInclude = {
-  user: {
-    select: {
-      id: true,
-      email: true,
-      name: true,
-      phone: true,
-      address: true,
-      role: true,
-      isVerified: true,
-      createdAt: true,
-    },
-  },
-  reviewedByAdmin: {
-    select: { id: true, email: true, name: true },
-  },
-};
-
-const PREMIUM_MONTHLY_PRICE = Number(process.env.PREMIUM_MONTHLY_PRICE || 75000);
-
-const subscriptionRequestSchema = z.object({
-  plan: z.enum(["PREMIUM"]).optional().default("PREMIUM"),
-  durationMonths: z.coerce.number().int().min(1).max(12).optional().default(1),
-  paymentReference: z.string().trim().max(120).optional(),
-  note: z.string().trim().max(500).optional(),
-});
-
-const subscriptionRequestInclude = {
-  sellerProfile: {
-    select: {
-      id: true,
-      shopName: true,
-      status: true,
-      subscriptionPlan: true,
-      subscriptionExpiresAt: true,
-    },
-  },
-  reviewedByAdmin: {
-    select: { id: true, email: true, name: true },
-  },
-};
-
-const staffPermissionsSchema = z.array(z.enum(SELLER_STAFF_PERMISSIONS)).min(1, "At least one permission is required");
-
-const grantStaffSchema = z.object({
-  email: z.string().email("Email không hợp lệ"),
-  permissions: staffPermissionsSchema,
-});
 
 router.use(authenticate);
 
-const requireSellerOwner = async (req: Request, res: Response) => {
-  const owner = await getSellerOwnerContext(req.user!.userId);
-  if (!owner) {
-    res.status(403).json({ success: false, message: "Only shop owner can manage staff" });
-    return null;
-  }
-  return owner;
-};
-
-router.get("/staff", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const owner = await requireSellerOwner(req, res);
-    if (!owner) return;
-
-    const staff = await prisma.sellerStaff.findMany({
-      where: { sellerId: owner.sellerId },
-      include: {
-        sellerProfile: {
-          select: {
-            id: true,
-            shopName: true,
-            status: true,
-            subscriptionPlan: true,
-            subscriptionExpiresAt: true,
-          },
-        },
-        user: { select: { id: true, email: true, name: true, avatar: true } },
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
-    res.json({ success: true, data: staff.map(formatSellerStaffMember) });
-  } catch (err) {
-    next(err);
-  }
+const updateShopProfileSchema = z.object({
+  shopName: z.string().trim().min(2, "Tên shop tối thiểu 2 ký tự").max(80).optional(),
+  bio: z.string().trim().max(300, "Giới thiệu tối đa 300 ký tự").nullable().optional(),
+  pickupAddress: z.string().trim().max(255).optional(),
+  bankName: z.string().trim().max(80).optional(),
+  bankAccountName: z.string().trim().max(120).optional(),
+  bankAccountNumber: z.string().trim().max(40).optional(),
 });
 
-router.post("/staff", async (req: Request, res: Response, next: NextFunction) => {
+const shopProfileSelect = {
+  id: true,
+  shopName: true,
+  pickupAddress: true,
+  bankName: true,
+  bankAccountName: true,
+  bankAccountNumber: true,
+  status: true,
+  user: { select: { id: true, name: true, avatar: true, bio: true } },
+} as const;
+
+router.get("/profile", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const owner = await requireSellerOwner(req, res);
-    if (!owner) return;
-
-    const parsed = grantStaffSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: parsed.error.flatten().fieldErrors.permissions ? "Invalid staff permission" : "Validation error",
-        errors: parsed.error.flatten().fieldErrors,
-      });
+    const sellerAccess = await getSellerAccessContext(req.user!.userId);
+    if (!sellerAccess || !sellerAccess.sellerProfile) {
+      res.status(403).json({ success: false, message: "Không có quyền xem cửa hàng" });
       return;
     }
 
-    const email = normalizeStaffEmail(parsed.data.email);
-    const permissions = [...new Set(parsed.data.permissions)];
-    const staffUser = await prisma.user.findUnique({
-      where: { email },
-      select: { id: true, email: true, name: true, avatar: true, role: true },
+    const profile = await prisma.sellerProfile.findUnique({
+      where: { id: sellerAccess.sellerProfile.id },
+      select: shopProfileSelect,
     });
-
-    if (!staffUser) {
-      res.status(404).json({ success: false, message: "User with this email not found" });
-      return;
-    }
-
-    if (staffUser.id === owner.sellerId) {
-      res.status(400).json({ success: false, message: "Cannot add yourself as staff" });
-      return;
-    }
-
-    if (staffUser.role === "ADMIN") {
-      res.status(400).json({ success: false, message: "Cannot add admin as staff" });
-      return;
-    }
-
-    const staff = await prisma.sellerStaff.upsert({
-      where: {
-        sellerId_userId: {
-          sellerId: owner.sellerId,
-          userId: staffUser.id,
-        },
-      },
-      create: {
-        sellerId: owner.sellerId,
-        sellerProfileId: owner.sellerProfile.id,
-        userId: staffUser.id,
-        email: staffUser.email,
-        permissions,
-        status: "ACTIVE",
-      },
-      update: {
-        email: staffUser.email,
-        permissions,
-        status: "ACTIVE",
-      },
-      include: {
-        sellerProfile: {
-          select: {
-            id: true,
-            shopName: true,
-            status: true,
-            subscriptionPlan: true,
-            subscriptionExpiresAt: true,
-          },
-        },
-        user: { select: { id: true, email: true, name: true, avatar: true } },
-      },
-    });
-
-    res.status(201).json({
-      success: true,
-      message: "Staff access granted",
-      data: formatSellerStaffMember(staff),
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-router.delete("/staff/:id", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const owner = await requireSellerOwner(req, res);
-    if (!owner) return;
-
-    const staffId = String(req.params.id);
-    const result = await prisma.sellerStaff.updateMany({
-      where: {
-        id: staffId,
-        sellerId: owner.sellerId,
-      },
-      data: { status: "REVOKED" },
-    });
-
-    if (result.count === 0) {
-      res.status(404).json({ success: false, message: "Staff access not found" });
-      return;
-    }
-
-    res.json({ success: true, message: "Staff access revoked" });
-  } catch (err) {
-    next(err);
-  }
-});
-
-router.get("/auction-eligibility", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_AUCTIONS");
-    if (!sellerAccess) {
-      res.status(403).json({ success: false, message: "Không có quyền quản lý đấu giá" });
-      return;
-    }
 
     res.json({
       success: true,
-      ...getAuctionEligibility(sellerAccess.sellerProfile, sellerAccess.isAdmin ? "ADMIN" : req.user!.role),
+      data: { ...profile, canEdit: sellerAccess.isOwner },
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.get("/application", async (req: Request, res: Response, next: NextFunction) => {
+router.put("/profile", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const application = await prisma.sellerProfile.findUnique({
-      where: { userId: req.user!.userId },
-      include: sellerProfileInclude,
-    });
-
-    if (!application) {
-      res.status(404).json({ success: false, message: "Seller application not found" });
+    const owner = await getSellerOwnerContext(req.user!.userId);
+    if (!owner) {
+      res.status(403).json({ success: false, message: "Chỉ chủ shop mới được sửa thông tin cửa hàng" });
       return;
     }
 
-    res.json({ success: true, application, sellerStatus: application.status });
+    const parsed = updateShopProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors });
+      return;
+    }
+
+    const { bio, ...profileData } = parsed.data;
+    const updated = await prisma.$transaction(async (tx) => {
+      if (bio !== undefined) {
+        await tx.user.update({ where: { id: owner.sellerId }, data: { bio: bio || null } });
+      }
+      return tx.sellerProfile.update({
+        where: { id: owner.sellerProfile.id },
+        data: profileData,
+        select: shopProfileSelect,
+      });
+    });
+
+    res.json({ success: true, message: "Đã lưu cài đặt cửa hàng", data: { ...updated, canEdit: true } });
   } catch (err) {
     next(err);
   }
 });
 
-router.get("/subscription", async (req: Request, res: Response, next: NextFunction) => {
+// Báo cáo doanh thu cho seller: tính trên các đơn đã hoàn tất, nhóm theo tháng đặt hàng.
+router.get("/reports", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "VIEW_DASHBOARD");
-    if (!sellerAccess || !sellerAccess.sellerProfile) {
-      res.status(403).json({ success: false, message: "Không có quyền xem dashboard seller" });
+    const sellerAccess = await getSellerAccessContext(req.user!.userId);
+    if (!sellerAccess) {
+      res.status(403).json({ success: false, message: "Không có quyền xem báo cáo" });
       return;
     }
 
-    const pendingRequest = await prisma.sellerSubscriptionRequest.findFirst({
-      where: {
-        sellerProfileId: sellerAccess.sellerProfile.id,
-        status: "PENDING",
-      },
-      include: subscriptionRequestInclude,
+    const sellerId = sellerAccess.sellerId;
+    const months = Math.min(12, Math.max(1, Number(req.query.months) || 6));
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth() - (months - 1), 1);
+
+    const orders = await prisma.order.findMany({
+      where: { sellerId, status: "COMPLETED", createdAt: { gte: start } },
       orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        totalPrice: true,
+        platformFeeRate: true,
+        platformFeeAmount: true,
+        sellerPayoutAmount: true,
+        payoutPaidAt: true,
+        createdAt: true,
+        product: { select: { id: true, title: true, images: true } },
+      },
     });
+
+    const monthKey = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+    const monthly = Array.from({ length: months }, (_, index) => {
+      const date = new Date(now.getFullYear(), now.getMonth() - (months - 1 - index), 1);
+      return { month: monthKey(date), orders: 0, gross: 0, fee: 0, net: 0 };
+    });
+    const monthIndex = new Map(monthly.map((item, index) => [item.month, index]));
+
+    const totals = { orders: 0, gross: 0, fee: 0, net: 0, paidOut: 0, pendingPayout: 0 };
+    const productTotals = new Map<string, { productId: string; title: string; orders: number; gross: number }>();
+
+    for (const order of orders) {
+      // Đơn tạo trước khi có phí sàn: tính bù theo tỷ lệ hiện hành để báo cáo không bị thiếu.
+      const settlement = order.sellerPayoutAmount === null ? calculateOrderSettlement(order.totalPrice) : null;
+      const fee = order.platformFeeAmount ?? settlement?.platformFeeAmount ?? 0;
+      const net = order.sellerPayoutAmount ?? settlement?.sellerPayoutAmount ?? order.totalPrice;
+
+      const row = monthly[monthIndex.get(monthKey(order.createdAt)) ?? -1];
+      if (row) {
+        row.orders += 1;
+        row.gross += order.totalPrice;
+        row.fee += fee;
+        row.net += net;
+      }
+
+      totals.orders += 1;
+      totals.gross += order.totalPrice;
+      totals.fee += fee;
+      totals.net += net;
+      if (order.payoutPaidAt) totals.paidOut += net;
+      else totals.pendingPayout += net;
+
+      if (order.product) {
+        const current = productTotals.get(order.product.id) ?? {
+          productId: order.product.id,
+          title: order.product.title,
+          orders: 0,
+          gross: 0,
+        };
+        current.orders += 1;
+        current.gross += order.totalPrice;
+        productTotals.set(order.product.id, current);
+      }
+    }
 
     res.json({
       success: true,
       data: {
-        plan: sellerAccess.sellerProfile.subscriptionPlan,
-        subscriptionExpiresAt: sellerAccess.sellerProfile.subscriptionExpiresAt,
-        monthlyFreeProductLimit: Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10),
-        premiumMonthlyPrice: PREMIUM_MONTHLY_PRICE,
-        pendingRequest,
+        months,
+        feeRate: PLATFORM_FEE_PERCENT,
+        totals,
+        monthly,
+        topProducts: [...productTotals.values()].sort((a, b) => b.gross - a.gross).slice(0, 5),
+        recentSettled: orders.slice(0, 20).map((order) => ({
+          id: order.id,
+          title: order.product?.title ?? "Đơn hàng",
+          createdAt: order.createdAt,
+          totalPrice: order.totalPrice,
+          platformFeeAmount: order.platformFeeAmount ?? calculateOrderSettlement(order.totalPrice).platformFeeAmount,
+          sellerPayoutAmount: order.sellerPayoutAmount ?? calculateOrderSettlement(order.totalPrice).sellerPayoutAmount,
+          payoutPaidAt: order.payoutPaidAt,
+        })),
       },
     });
   } catch (err) {
@@ -315,22 +187,174 @@ router.get("/subscription", async (req: Request, res: Response, next: NextFuncti
   }
 });
 
-router.get("/subscription-requests", async (req: Request, res: Response, next: NextFunction) => {
+router.get("/stats", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const seller = await getSellingUser(req.user!.userId);
-    if (!canSell(seller)) {
-      res.status(403).json(sellerBlockedResponse(seller?.sellerProfile?.status));
+    const sellerAccess = await getSellerAccessContext(req.user!.userId);
+    if (!sellerAccess) {
+      res.status(403).json({ success: false, message: "Không có quyền xem dashboard" });
       return;
     }
 
-    const requests = await prisma.sellerSubscriptionRequest.findMany({
-      where: { sellerProfileId: seller!.sellerProfile!.id },
-      include: subscriptionRequestInclude,
-      orderBy: { createdAt: "desc" },
-      take: 20,
-    });
+    const sellerId = sellerAccess.sellerId;
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+    const revenueStatuses = ["PAID", "SHIPPED", "DELIVERED", "COMPLETED"] as const;
 
-    res.json({ success: true, data: requests });
+    const [productGroups, orderGroups, totalRevenue, monthRevenue, liveAuctions, recentOrders, settled, pendingPayout, listingFees, wallet] = await Promise.all([
+      prisma.product.groupBy({ by: ["status"], where: { sellerId }, _count: { _all: true } }),
+      prisma.order.groupBy({ by: ["status"], where: { sellerId }, _count: { _all: true } }),
+      prisma.order.aggregate({
+        where: { sellerId, status: { in: [...revenueStatuses] } },
+        _sum: { totalPrice: true },
+      }),
+      prisma.order.aggregate({
+        where: { sellerId, status: { in: [...revenueStatuses] }, createdAt: { gte: monthStart } },
+        _sum: { totalPrice: true },
+      }),
+      prisma.auction.count({ where: { sellerId, status: "LIVE" } }),
+      prisma.order.findMany({
+        where: { sellerId },
+        orderBy: { createdAt: "desc" },
+        take: 5,
+        select: {
+          id: true,
+          status: true,
+          paymentStatus: true,
+          totalPrice: true,
+          createdAt: true,
+          buyer: { select: { id: true, name: true, avatar: true } },
+          product: { select: { id: true, title: true, images: true } },
+        },
+      }),
+      prisma.order.aggregate({
+        where: { sellerId, status: "COMPLETED" },
+        _sum: { platformFeeAmount: true, sellerPayoutAmount: true },
+      }),
+      prisma.order.aggregate({
+        where: { sellerId, status: "COMPLETED", payoutPaidAt: null },
+        _sum: { sellerPayoutAmount: true },
+      }),
+      prisma.walletTransaction.aggregate({
+        where: { userId: sellerId, type: { in: ["LISTING_FEE", "LISTING_REFUND"] } },
+        _sum: { amount: true },
+      }),
+      prisma.user.findUnique({ where: { id: sellerId }, select: { walletBalance: true } }),
+    ]);
+
+    const productsByStatus = Object.fromEntries(productGroups.map((g) => [g.status, g._count._all]));
+    const ordersByStatus = Object.fromEntries(orderGroups.map((g) => [g.status, g._count._all]));
+
+    res.json({
+      success: true,
+      data: {
+        products: {
+          total: productGroups.reduce((sum, g) => sum + g._count._all, 0),
+          byStatus: productsByStatus,
+        },
+        orders: {
+          total: orderGroups.reduce((sum, g) => sum + g._count._all, 0),
+          byStatus: ordersByStatus,
+        },
+        revenue: {
+          total: totalRevenue._sum.totalPrice ?? 0,
+          thisMonth: monthRevenue._sum.totalPrice ?? 0,
+        },
+        platformFees: {
+          rate: PLATFORM_FEE_PERCENT,
+          // Phí sàn nay thu lúc đăng bán (trừ từ ví), đã trừ phần hoàn lại.
+          total: -(listingFees._sum.amount ?? 0),
+          walletBalance: wallet?.walletBalance ?? 0,
+        },
+        payout: {
+          net: settled._sum.sellerPayoutAmount ?? 0,
+          pending: pendingPayout._sum.sellerPayoutAmount ?? 0,
+        },
+        liveAuctions,
+        recentOrders,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ─── Gói Premium (cần để mở đấu giá) ───
+
+const platformBank = () => ({
+  bankCode: process.env.PLATFORM_BANK_CODE?.trim() || "",
+  bankName: process.env.PLATFORM_BANK_NAME?.trim() || "",
+  accountNumber: process.env.PLATFORM_BANK_ACCOUNT_NUMBER?.trim() || "",
+  accountName: process.env.PLATFORM_BANK_ACCOUNT_NAME?.trim() || "",
+});
+
+const paymentInstruction = (request: { id: string; amount: number | null }) => {
+  const bank = platformBank();
+  const amount = request.amount ?? 0;
+  const transferContent = subscriptionMemo(request.id);
+  const qrUrl = bank.bankCode
+    ? `https://img.vietqr.io/image/${encodeURIComponent(bank.bankCode)}-${encodeURIComponent(bank.accountNumber)}-compact2.png?${new URLSearchParams({
+        amount: String(amount),
+        addInfo: transferContent,
+        accountName: bank.accountName,
+      })}`
+    : "";
+  return { qrUrl, amount, transferContent, ...bank };
+};
+
+const historySelect = {
+  id: true,
+  plan: true,
+  durationMonths: true,
+  amount: true,
+  paymentReference: true,
+  note: true,
+  status: true,
+  rejectedReason: true,
+  createdAt: true,
+} as const;
+
+router.get("/subscription", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const owner = await getSellerOwnerContext(req.user!.userId);
+    if (!owner) {
+      res.status(403).json({ success: false, message: "Chỉ chủ shop mới xem được gói dịch vụ" });
+      return;
+    }
+    const profile = await prisma.sellerProfile.findUniqueOrThrow({
+      where: { id: owner.sellerProfile.id },
+      select: { subscriptionPlan: true, subscriptionExpiresAt: true },
+    });
+    const plan = getEffectivePlan(profile);
+    const [quota, history, pending] = await Promise.all([
+      getMonthlyQuota(owner.sellerId),
+      prisma.sellerSubscriptionRequest.findMany({ where: { sellerProfileId: owner.sellerProfile.id }, orderBy: { createdAt: "desc" }, take: 10, select: historySelect }),
+      prisma.sellerSubscriptionRequest.findFirst({ where: { sellerProfileId: owner.sellerProfile.id, status: "PENDING" }, orderBy: { createdAt: "desc" }, select: historySelect }),
+    ]);
+    const bank = platformBank();
+
+    res.json({
+      success: true,
+      data: {
+        plan: plan.effectivePlan,
+        rawPlan: plan.rawPlan,
+        effectivePlan: plan.effectivePlan,
+        isEffectivePremium: plan.effectivePlan === "PREMIUM",
+        isExpired: plan.isExpired,
+        expiresAt: plan.expiresAt,
+        subscriptionExpiresAt: plan.expiresAt,
+        active: plan.effectivePlan === "PREMIUM",
+        premiumMonthlyPrice: PREMIUM_MONTHLY_PRICE,
+        monthlyPriceVnd: PREMIUM_MONTHLY_PRICE,
+        durationPricing: durationPricing(),
+        ...quota,
+        bankAccount: { ...bank, branch: "" },
+        autoActivateEnabled: Boolean(process.env.SEPAY_API_KEY?.trim()),
+        pendingRequest: pending,
+        pendingPaymentInstruction: pending ? paymentInstruction(pending) : null,
+      },
+      history,
+    });
   } catch (err) {
     next(err);
   }
@@ -338,213 +362,108 @@ router.get("/subscription-requests", async (req: Request, res: Response, next: N
 
 router.post("/subscription-requests", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const seller = await getSellingUser(req.user!.userId);
-    if (!canSell(seller)) {
-      res.status(403).json(sellerBlockedResponse(seller?.sellerProfile?.status));
+    const owner = await getSellerOwnerContext(req.user!.userId);
+    if (!owner) {
+      res.status(403).json({ success: false, message: "Chỉ chủ shop mới mua được gói" });
+      return;
+    }
+    const parsed = z.object({ durationMonths: z.coerce.number().int() }).safeParse(req.body);
+    if (!parsed.success || !(PREMIUM_DURATIONS as readonly number[]).includes(parsed.data.durationMonths)) {
+      res.status(400).json({ success: false, message: "Thời hạn gói không hợp lệ (1, 3, 6 hoặc 12 tháng)" });
+      return;
+    }
+    const bank = platformBank();
+    if (!bank.accountNumber || !bank.accountName) {
+      res.status(503).json({ success: false, message: "Sàn chưa cấu hình tài khoản nhận tiền. Vui lòng liên hệ admin." });
       return;
     }
 
-    const parsed = subscriptionRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors });
-      return;
-    }
-
-    const existingPending = await prisma.sellerSubscriptionRequest.findFirst({
-      where: {
-        sellerProfileId: seller!.sellerProfile!.id,
-        status: "PENDING",
-      },
-      select: { id: true },
+    const months = parsed.data.durationMonths;
+    const amount = PREMIUM_MONTHLY_PRICE * months;
+    // Mỗi shop chỉ giữ một yêu cầu đang chờ: dùng lại nếu cùng thời hạn, ngược lại thay bằng yêu cầu mới.
+    const existing = await prisma.sellerSubscriptionRequest.findFirst({
+      where: { sellerProfileId: owner.sellerProfile.id, status: "PENDING" },
+      orderBy: { createdAt: "desc" },
     });
-
-    if (existingPending) {
-      res.status(409).json({
-        success: false,
-        message: "You already have a pending Premium request",
-        requestId: existingPending.id,
+    let request = existing && existing.durationMonths === months ? existing : null;
+    if (!request) {
+      await prisma.sellerSubscriptionRequest.updateMany({
+        where: { sellerProfileId: owner.sellerProfile.id, status: "PENDING" },
+        data: { status: "REJECTED", rejectedReason: "Thay bằng yêu cầu mới", reviewedAt: new Date() },
       });
-      return;
+      const created = await prisma.sellerSubscriptionRequest.create({
+        data: { sellerProfileId: owner.sellerProfile.id, plan: "PREMIUM", durationMonths: months, amount },
+      });
+      request = await prisma.sellerSubscriptionRequest.update({
+        where: { id: created.id },
+        data: { paymentReference: subscriptionMemo(created.id) },
+      });
     }
-
-    const request = await prisma.sellerSubscriptionRequest.create({
-      data: {
-        sellerProfileId: seller!.sellerProfile!.id,
-        plan: "PREMIUM",
-        durationMonths: parsed.data.durationMonths,
-        amount: parsed.data.durationMonths * PREMIUM_MONTHLY_PRICE,
-        paymentReference: parsed.data.paymentReference,
-        note: parsed.data.note,
-      },
-      include: subscriptionRequestInclude,
-    });
 
     res.status(201).json({
       success: true,
-      message: "Premium request submitted",
-      data: request,
+      data: {
+        id: request.id,
+        plan: request.plan,
+        durationMonths: request.durationMonths,
+        amount: request.amount,
+        paymentReference: request.paymentReference,
+        note: request.note,
+        status: request.status,
+        rejectedReason: request.rejectedReason,
+        createdAt: request.createdAt,
+      },
+      paymentInstruction: paymentInstruction(request),
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.post("/application", uploadSellerIdentityImages, async (req: Request, res: Response, next: NextFunction) => {
-  const uploadedFiles = req.files as SellerIdentityUploadFiles | undefined;
-  const identityFiles = getSellerIdentityUploadFiles(uploadedFiles);
-  const uploadedObjectPaths: string[] = [];
-
-  const fail = async (status: number, payload: Record<string, unknown>) => {
-    res.status(status).json(payload);
-  };
-
+// Người bán bấm "Tôi đã chuyển khoản": gói chỉ được kích hoạt khi sàn nhận được tiền (webhook SePay) hoặc admin xác nhận.
+router.post("/subscription-requests/:id/confirm-payment", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const parsed = sellerApplicationSchema.safeParse(normalizeApplicationBody(req.body));
-    if (!parsed.success) {
-      await fail(400, {
-        success: false,
-        message: "Validation error",
-        errors: parsed.error.flatten().fieldErrors,
-      });
+    const owner = await getSellerOwnerContext(req.user!.userId);
+    if (!owner) {
+      res.status(403).json({ success: false, message: "Chỉ chủ shop mới xác minh được thanh toán" });
       return;
     }
-
-    if (!identityFiles.idCardFrontFile || !identityFiles.idCardBackFile) {
-      await fail(400, {
-        success: false,
-        message: "Validation error",
-        errors: {
-          idCardFrontImage: identityFiles.idCardFrontFile ? undefined : ["ID card front image is required"],
-          idCardBackImage: identityFiles.idCardBackFile ? undefined : ["ID card back image is required"],
-        },
-      });
-      return;
-    }
-
-    const user = await prisma.user.findUnique({
-      where: { id: req.user!.userId },
-      include: { sellerProfile: true },
+    const request = await prisma.sellerSubscriptionRequest.findFirst({
+      where: { id: String(req.params.id), sellerProfileId: owner.sellerProfile.id },
     });
-
-    if (!user) {
-      await fail(404, { success: false, message: "User not found" });
+    if (!request) {
+      res.status(404).json({ success: false, message: "Không tìm thấy yêu cầu" });
       return;
     }
-
-    if (!user.isVerified) {
-      await fail(403, {
-        success: false,
-        message: "Please verify your email before applying to become a seller",
-        requiresOtp: true,
-        email: user.email,
-      });
+    if (request.status === "APPROVED") {
+      const profile = await prisma.sellerProfile.findUniqueOrThrow({ where: { id: owner.sellerProfile.id }, select: { subscriptionExpiresAt: true } });
+      res.json({ success: true, verified: true, alreadyActivated: true, message: "Gói Premium đã được kích hoạt.", subscriptionExpiresAt: profile.subscriptionExpiresAt });
       return;
     }
-
-    if (normalizeName(parsed.data.bankAccountHolder) !== normalizeName(parsed.data.legalName)) {
-      await fail(400, {
-        success: false,
-        message: "Bank account holder must match legal name on ID card",
-      });
+    if (request.status === "REJECTED") {
+      res.json({ success: true, verified: false, message: "Yêu cầu này đã bị đóng. Hãy tạo yêu cầu mới." });
       return;
     }
-
-    if (user.sellerProfile?.status === "PENDING") {
-      await fail(409, {
-        success: false,
-        message: "Seller application is already pending verification",
-        sellerStatus: "PENDING",
-      });
-      return;
-    }
-
-    if (user.sellerProfile?.status === "APPROVED") {
-      await fail(409, {
-        success: false,
-        message: "Seller account already approved",
-        sellerStatus: "APPROVED",
-      });
-      return;
-    }
-
-    if (user.sellerProfile?.status === "SUSPENDED") {
-      await fail(403, {
-        success: false,
-        message: "Seller account is suspended",
-        sellerStatus: "SUSPENDED",
-      });
-      return;
-    }
-
-    const idCardFrontAsset = await uploadToSupabase(identityFiles.idCardFrontFile, "id-cards", "seller-applications");
-    uploadedObjectPaths.push(idCardFrontAsset.path);
-
-    const idCardBackAsset = await uploadToSupabase(identityFiles.idCardBackFile, "id-cards", "seller-applications");
-    uploadedObjectPaths.push(idCardBackAsset.path);
-
-    const selfieAsset = identityFiles.selfieFile
-      ? await uploadToSupabase(identityFiles.selfieFile, "id-cards", "seller-applications")
-      : null;
-    if (selfieAsset) uploadedObjectPaths.push(selfieAsset.path);
-
-    const application = await prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: user.id },
-        data: {
-          name: parsed.data.legalName,
-          phone: parsed.data.phone,
-          address: parsed.data.pickupAddress,
-          role: "BUYER",
-        },
-      });
-
-      const data = {
-        shopName: parsed.data.shopName,
-        idCardFrontUrl: idCardFrontAsset.path,
-        idCardBackUrl: idCardBackAsset.path,
-        selfieUrl: selfieAsset?.path || null,
-        bankAccountName: parsed.data.bankAccountHolder,
-        bankAccountNumber: parsed.data.bankAccountNumber,
-        bankName: parsed.data.bankName || "Not provided",
-        pickupAddress: parsed.data.pickupAddress,
-        status: "PENDING" as const,
-        rejectedReason: null,
-        reviewedBy: null,
-        reviewedAt: null,
-      };
-
-      const saved = user.sellerProfile
-        ? await tx.sellerProfile.update({
-            where: { userId: user.id },
-            data,
-            include: sellerProfileInclude,
-          })
-        : await tx.sellerProfile.create({
-            data: { userId: user.id, ...data },
-            include: sellerProfileInclude,
-          });
-
-      await tx.sellerStatusHistory.create({
-        data: {
-          sellerProfileId: saved.id,
-          fromStatus: user.sellerProfile?.status ?? null,
-          toStatus: "PENDING",
-          actorId: user.id,
-          reason: user.sellerProfile?.status === "REJECTED" ? "Seller resubmitted application" : "Seller submitted application",
-        },
-      });
-
-      return saved;
-    });
-
-    res.status(201).json({
+    res.json({
       success: true,
-      message: "Seller application submitted and pending verification",
-      sellerStatus: "PENDING",
-      application,
+      verified: false,
+      message: "Chưa nhận được chuyển khoản. Nếu bạn vừa chuyển, chờ ít phút để ngân hàng báo về, hoặc liên hệ admin kèm nội dung chuyển khoản.",
     });
   } catch (err) {
-    await removeSupabaseObjects("id-cards", uploadedObjectPaths);
+    next(err);
+  }
+});
+
+router.post("/subscription/cancel", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const owner = await getSellerOwnerContext(req.user!.userId);
+    if (!owner) {
+      res.status(403).json({ success: false, message: "Chỉ chủ shop mới huỷ được gói" });
+      return;
+    }
+    await prisma.sellerProfile.update({ where: { id: owner.sellerProfile.id }, data: { subscriptionPlan: "FREE", subscriptionExpiresAt: null } });
+    res.json({ success: true, message: "Đã chuyển về gói FREE. Các phiên đấu giá đang chạy vẫn diễn ra bình thường." });
+  } catch (err) {
     next(err);
   }
 });

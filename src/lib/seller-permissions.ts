@@ -7,8 +7,6 @@ export type SellingUser = {
     id: string;
     shopName: string;
     status: string;
-    subscriptionPlan: string;
-    subscriptionExpiresAt: Date | null;
   } | null;
 };
 
@@ -23,15 +21,13 @@ export const getSellingUser = (userId: string): Promise<SellingUser | null> =>
           id: true,
           shopName: true,
           status: true,
-          subscriptionPlan: true,
-          subscriptionExpiresAt: true,
         },
       },
     },
   });
 
 export const canSell = (user: SellingUser | null): boolean =>
-  Boolean(user && (user.role === "ADMIN" || (user.role === "SELLER" && user.sellerProfile?.status === "APPROVED")));
+  Boolean(user && (user.role === "ADMIN" || ((user.role === "SELLER" || user.role === "BUYER") && user.sellerProfile?.status === "APPROVED")));
 
 export const sellerBlockedResponse = (status?: string) => ({
   success: false,

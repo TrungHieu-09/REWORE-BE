@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { Prisma } from ".prisma/client";
-import { authenticate } from "../middleware/auth.middleware";
+import { authenticate, blockSellerBuying } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { formatProductSeller, publicSellerSelect } from "../lib/public-seller";
 
@@ -79,7 +79,7 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
   }
 });
 
-router.post("/", async (req: Request, res: Response, next: NextFunction) => {
+router.post("/", blockSellerBuying, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = cartItemSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -115,6 +115,15 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
       return;
     }
 
+    const existing = await prisma.cartItem.findUnique({
+      where: { userId_productId: { userId: req.user!.userId, productId: product.id } },
+      include: cartInclude,
+    });
+    if (existing) {
+      res.status(200).json({ success: true, message: "Sản phẩm đã có trong giỏ hàng", data: formatCartItem(existing) });
+      return;
+    }
+
     try {
       const item = await prisma.cartItem.create({
         data: { userId: req.user!.userId, productId: product.id },
@@ -123,7 +132,7 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
       res.status(201).json({ success: true, data: formatCartItem(item) });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
-        res.status(409).json({ success: false, message: "Sản phẩm đã có trong giỏ hàng" });
+        res.status(200).json({ success: true, message: "Sản phẩm đã có trong giỏ hàng" });
         return;
       }
       throw err;

@@ -1,4 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
+import { chargeListingFee, getWalletSummary, listingFeeFor } from "../lib/wallet";
+import { PLATFORM_FEE_PERCENT } from "../lib/platform-fee";
 import { z } from "zod";
 import { authenticate, optionalAuthenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
@@ -6,18 +8,12 @@ import { Prisma } from ".prisma/client";
 import { removeSupabaseObjects, uploadToSupabase } from "../lib/supabase-storage";
 import { getProductImageUploadFiles, ProductImageUploadFiles, uploadProductImages } from "../middleware/upload.middleware";
 import { formatProductSeller, publicSellerSelect } from "../lib/public-seller";
-import { isPremiumSellerSubscriptionActive } from "../lib/auction-eligibility";
-import { getSellerAccessContext } from "../lib/seller-staff";
+import { countMonthlyProducts, FREE_MONTHLY_PRODUCT_LIMIT, hasPremiumForAuction } from "../lib/subscription";
+import { ensureSellerForListing, getSellerAccessContext } from "../lib/seller-access";
+
+class InsufficientWalletError extends Error {}
 
 const router = Router();
-const FREE_MONTHLY_PRODUCT_LIMIT = Number(process.env.FREE_MONTHLY_PRODUCT_LIMIT || 10);
-
-const startOfCurrentMonth = () => {
-  const date = new Date();
-  date.setDate(1);
-  date.setHours(0, 0, 0, 0);
-  return date;
-};
 
 const parseOptionalStringArray = (value: unknown) => {
   if (value === undefined) return undefined;
@@ -37,7 +33,7 @@ const parseOptionalStringArray = (value: unknown) => {
 
 const createProductSchema = z.object({
   title: z.string().min(3, "Tên sản phẩm tối thiểu 3 ký tự"),
-  description: z.string().min(10, "Mô tả tối thiểu 10 ký tự"),
+  description: z.string().trim().default(""),
   price: z.coerce.number().positive("Giá phải là số dương"),
   category: z.string().min(1),
   condition: z.enum(["NEW", "LIKE_NEW", "GOOD", "FAIR", "POOR"]),
@@ -103,8 +99,8 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
     const { category, condition, minPrice, maxPrice, search, sellerId, sortBy } = req.query;
     const requestedSellerId = sellerId ? String(sellerId) : undefined;
     const sellerAccess = req.user && requestedSellerId
-      ? (await getSellerAccessContext(req.user.userId, "VIEW_DASHBOARD")) ??
-        (await getSellerAccessContext(req.user.userId, "MANAGE_PRODUCTS"))
+      ? (await getSellerAccessContext(req.user.userId)) ??
+        (await getSellerAccessContext(req.user.userId))
       : null;
     const canViewSellerInventory = Boolean(
       requestedSellerId &&
@@ -159,7 +155,7 @@ router.get("/", optionalAuthenticate, async (req: Request, res: Response, next: 
  *       404:
  *         description: Không tìm thấy
  */
-router.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
+router.get("/:id", optionalAuthenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const productId = String(req.params.id);
     const product = await prisma.product.findUnique({
@@ -168,10 +164,33 @@ router.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
     });
     if (!product) { res.status(404).json({ success: false, message: "Sản phẩm không tìm thấy" }); return; }
 
+    // Món chưa được duyệt, bị từ chối, bị ẩn... chỉ chủ shop và admin xem được.
+    if (!["ACTIVE", "AUCTION", "SOLD"].includes(product.status)) {
+      const isOwner = req.user?.userId === product.sellerId;
+      if (!isOwner && req.user?.role !== "ADMIN") {
+        res.status(404).json({ success: false, message: "Sản phẩm không tìm thấy" });
+        return;
+      }
+    }
+
     // Tăng view count
     await prisma.product.update({ where: { id: productId }, data: { viewCount: { increment: 1 } } });
 
-    res.json({ success: true, data: formatProductSeller(product) });
+    const activeHold =
+      product.availabilityStatus === "held"
+        ? await prisma.productHold.findFirst({
+            where: { productId, status: "ACTIVE", expiresAt: { gt: new Date() } },
+            select: { userId: true, expiresAt: true },
+          })
+        : null;
+
+    res.json({
+      success: true,
+      data: {
+        ...formatProductSeller(product),
+        hold: activeHold ? { expiresAt: activeHold.expiresAt, heldByMe: activeHold.userId === req.user?.userId } : null,
+      },
+    });
   } catch (err) { next(err); }
 });
 
@@ -200,9 +219,9 @@ router.post("/", authenticate, uploadProductImages, async (req: Request, res: Re
   const uploadedProductPaths: string[] = [];
 
   try {
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_PRODUCTS");
-    if (!sellerAccess) {
-      res.status(403).json({ success: false, message: "Không có quyền quản lý sản phẩm" });
+    const sellerAccess = await ensureSellerForListing(req.user!.userId);
+    if (!sellerAccess.ok) {
+      res.status(sellerAccess.status).json({ success: false, message: sellerAccess.message, reputation: sellerAccess.reputation });
       return;
     }
 
@@ -211,24 +230,31 @@ router.post("/", authenticate, uploadProductImages, async (req: Request, res: Re
       res.status(400).json({ success: false, message: "Validation error", errors: parsed.error.flatten().fieldErrors }); return;
     }
 
-    if (!sellerAccess.isAdmin && !isPremiumSellerSubscriptionActive(sellerAccess.sellerProfile ?? null)) {
-      const usedThisMonth = await prisma.product.count({
-        where: {
-          sellerId: sellerAccess.sellerId,
-          createdAt: { gte: startOfCurrentMonth() },
-        },
+    if (!sellerAccess.isAdmin) {
+      const bank = await prisma.sellerProfile.findUnique({
+        where: { userId: sellerAccess.sellerId },
+        select: { bankName: true, bankAccountNumber: true, bankAccountName: true },
       });
-
-      if (usedThisMonth >= FREE_MONTHLY_PRODUCT_LIMIT) {
-        res.status(403).json({
+      if (!bank?.bankName?.trim() || !bank.bankAccountNumber?.trim() || !bank.bankAccountName?.trim()) {
+        res.status(400).json({
           success: false,
-          message: `Gói Free được đăng tối đa ${FREE_MONTHLY_PRODUCT_LIMIT} sản phẩm mỗi tháng. Nâng cấp Premium để đăng không giới hạn.`,
-          requiresPremium: true,
-          currentPlan: sellerAccess.sellerProfile?.subscriptionPlan || "FREE",
-          monthlyLimit: FREE_MONTHLY_PRODUCT_LIMIT,
-          usedThisMonth,
+          code: "BANK_INFO_REQUIRED",
+          message: "Bạn cần cập nhật tài khoản ngân hàng nhận tiền trước khi đăng bán để người mua chuyển khoản trực tiếp cho bạn.",
         });
         return;
+      }
+      if (!(await hasPremiumForAuction(sellerAccess.sellerId))) {
+        const usedThisMonth = await countMonthlyProducts(sellerAccess.sellerId);
+        if (usedThisMonth >= FREE_MONTHLY_PRODUCT_LIMIT) {
+          res.status(403).json({
+            success: false,
+            code: "FREE_LIMIT_REACHED",
+            message: `Gói FREE được đăng tối đa ${FREE_MONTHLY_PRODUCT_LIMIT} sản phẩm mỗi tháng. Nâng cấp Premium để đăng không giới hạn.`,
+            monthlyUsed: usedThisMonth,
+            monthlyLimit: FREE_MONTHLY_PRODUCT_LIMIT,
+          });
+          return;
+        }
       }
     }
 
@@ -245,11 +271,35 @@ router.post("/", authenticate, uploadProductImages, async (req: Request, res: Re
       ...uploadedImages.filter((url): url is string => Boolean(url)),
     ];
 
-    const product = await prisma.product.create({
-      data: { ...parsed.data, images, sellerId: sellerAccess.sellerId },
-      include: productInclude,
+    // Người dùng thường (role BUYER) đăng bán thì chờ admin duyệt; seller do admin cấp và admin đăng thẳng lên cửa hàng.
+    const needsReview = req.user!.role === "BUYER";
+    // Phí sàn trừ vào ví lúc đăng; ví không đủ thì không đăng được. Admin đăng hộ thì không mất phí.
+    const fee = sellerAccess.isAdmin ? 0 : listingFeeFor(parsed.data.price);
+    const created = await prisma.$transaction(async (tx) => {
+      const product = await tx.product.create({
+        data: { ...parsed.data, images, sellerId: sellerAccess.sellerId, status: needsReview ? "PENDING_REVIEW" : "ACTIVE" },
+        include: productInclude,
+      });
+      const charged = await chargeListingFee(tx, sellerAccess.sellerId, product.id, fee, product.title);
+      if (!charged) throw new InsufficientWalletError();
+      return product;
+    }).catch((err) => {
+      if (err instanceof InsufficientWalletError) return null;
+      throw err;
     });
-    res.status(201).json({ success: true, data: formatProductSeller(product) });
+    if (!created) {
+      await removeSupabaseObjects("product-images", uploadedProductPaths);
+      const summary = await getWalletSummary(sellerAccess.sellerId, 0);
+      res.status(402).json({
+        success: false,
+        code: "WALLET_INSUFFICIENT",
+        message: `Ví không đủ để trả phí sàn ${PLATFORM_FEE_PERCENT}% (${fee.toLocaleString("vi-VN")}₫). Hãy nạp thêm tiền vào ví.`,
+        fee,
+        balance: summary.balance,
+      });
+      return;
+    }
+    res.status(201).json({ success: true, data: formatProductSeller(created), fee });
   } catch (err) {
     await removeSupabaseObjects("product-images", uploadedProductPaths);
     next(err);
@@ -287,7 +337,7 @@ router.put("/:id", authenticate, uploadProductImages, async (req: Request, res: 
 
   try {
     const productId = String(req.params.id);
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_PRODUCTS");
+    const sellerAccess = await getSellerAccessContext(req.user!.userId);
     if (!sellerAccess) {
       res.status(403).json({ success: false, message: "Không có quyền quản lý sản phẩm" });
       return;
@@ -317,7 +367,15 @@ router.put("/:id", authenticate, uploadProductImages, async (req: Request, res: 
       ...(imageUrls.length ? { images: [...(parsed.data.images ?? []), ...imageUrls] } : {}),
     };
 
-    const product = await prisma.product.update({ where: { id: productId }, data, include: productInclude });
+    // Người bán thường sửa nội dung món đồ (không phải chỉ đổi giá) thì phải được duyệt lại.
+    const onlyPrice = Object.keys(parsed.data).every((key) => key === "price") && imageUrls.length === 0;
+    const reReview =
+      req.user!.role === "BUYER" && !sellerAccess.isAdmin && !onlyPrice && ["ACTIVE", "REJECTED"].includes(existing.status);
+    const product = await prisma.product.update({
+      where: { id: productId },
+      data: reReview ? { ...data, status: "PENDING_REVIEW", reviewNote: null } : data,
+      include: productInclude,
+    });
     res.json({ success: true, data: formatProductSeller(product) });
   } catch (err) {
     await removeSupabaseObjects("product-images", uploadedProductPaths);
@@ -345,7 +403,7 @@ router.put("/:id", authenticate, uploadProductImages, async (req: Request, res: 
 router.delete("/:id", authenticate, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const productId = String(req.params.id);
-    const sellerAccess = await getSellerAccessContext(req.user!.userId, "MANAGE_PRODUCTS");
+    const sellerAccess = await getSellerAccessContext(req.user!.userId);
     if (!sellerAccess) {
       res.status(403).json({ success: false, message: "Không có quyền quản lý sản phẩm" });
       return;

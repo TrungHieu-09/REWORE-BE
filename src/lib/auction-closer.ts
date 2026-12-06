@@ -1,4 +1,7 @@
 import { prisma } from "./prisma";
+import { calculateOrderSettlement } from "./platform-fee";
+import { paidOrderFields, settleAuctionPayment } from "./wallet";
+import { notify } from "./notifications";
 
 let auctionCloserTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -28,6 +31,7 @@ export async function closeEndedAuctions(): Promise<void> {
 
   console.log(`[AUCTION CLOSER] Found ${expiredAuctions.length} expired auction(s) to close.`);
 
+  const settledMessages: { buyerId: string; sellerId: string; amount: number; title: string }[] = [];
   for (const auction of expiredAuctions) {
     try {
       await prisma.$transaction(async (tx) => {
@@ -43,6 +47,17 @@ export async function closeEndedAuctions(): Promise<void> {
         });
 
         if (winningBid) {
+          // Tiền ra giá nằm sẵn trong ví: chuyển sang ví người bán, đơn đã thanh toán.
+          const paid = await settleAuctionPayment(tx, {
+            buyerId: winningBid.bidderId,
+            sellerId: auction.sellerId,
+            auctionId: auction.id,
+            amount: winningBid.amount,
+            title: auction.product?.title ?? "sản phẩm",
+          });
+          if (paid) {
+            settledMessages.push({ buyerId: winningBid.bidderId, sellerId: auction.sellerId, amount: winningBid.amount, title: auction.product?.title ?? "sản phẩm" });
+          }
           // Tạo Order cho winner
           await tx.order.create({
             data: {
@@ -51,9 +66,9 @@ export async function closeEndedAuctions(): Promise<void> {
               productId: auction.productId,
               auctionId: auction.id,
               totalPrice: winningBid.amount,
+              ...calculateOrderSettlement(winningBid.amount),
               shippingFee: 0,
-              status: "PENDING",
-              paymentStatus: "UNPAID",
+              ...(paid ? paidOrderFields(winningBid.amount) : { status: "PENDING" as const, paymentStatus: "UNPAID" as const }),
             },
           });
 
@@ -79,6 +94,11 @@ export async function closeEndedAuctions(): Promise<void> {
     } catch (err) {
       console.error(`[AUCTION CLOSER] Failed to close auction ${auction.id}:`, err);
     }
+  }
+
+  for (const info of settledMessages) {
+    void notify({ userId: info.buyerId, type: "AUCTION_WON", title: "Bạn đã thắng đấu giá", body: `"${info.title}" · ${info.amount.toLocaleString("vi-VN")} ₫ đã trừ từ ví. Người bán sẽ gửi hàng.`, link: "/profile#orders" });
+    void notify({ userId: info.sellerId, type: "AUCTION_SOLD", title: "Phiên đấu giá đã bán được", body: `+${info.amount.toLocaleString("vi-VN")} ₫ vào ví. Hãy gửi hàng cho người thắng.`, link: "/seller/orders" });
   }
 }
 

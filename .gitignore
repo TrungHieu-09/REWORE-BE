@@ -24,3 +24,6 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Ảnh tải lên khi chạy dev chưa cấu hình Supabase
+uploads/

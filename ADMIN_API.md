@@ -61,44 +61,37 @@ Returns seller profile detail with ID card signed URLs, user info, review admin,
 
 with signed URLs that expire after 5 minutes. FE should call this endpoint again when admin needs to reload expired images.
 
-### POST /admin/sellers/:id/approve
+### POST /admin/users
 
-Approves seller profile, sets user role to `SELLER`, writes `SellerStatusHistory`, writes `AdminActionLog`, and sends result email.
-
-### POST /admin/sellers/:id/reject
+Admin them nguoi dung moi kem role. Thay cho luong approve/reject ho so seller va `POST /admin/sellers` cu.
 
 Body:
 
 ```json
 {
-  "reason": "Ảnh CCCD không rõ hoặc tên tài khoản ngân hàng không khớp"
+  "email": "seller@rewore.vn",
+  "name": "Nguyen Van A",
+  "password": "Seller@123456",
+  "phone": "0901234567",
+  "address": "12 Nguyen Hue, Q1",
+  "role": "SELLER",
+  "shopName": "Vintage Corner"
 }
 ```
 
-Rejects seller profile, keeps user as `BUYER`, writes history/log, and sends result email.
+Bat buoc: `email`, `name`, `password` (>= 8 ky tu). `role` la `BUYER` (mac dinh) hoac `SELLER`; khong tao duoc `ADMIN` qua API nay. Tai khoan duoc danh dau da xac thuc (`isVerified: true`) nen dang nhap duoc ngay. Neu `role = SELLER`, backend tu tao `SellerProfile` mac dinh (status `APPROVED`, plan `FREE`, khong KYC/ngan hang); `shopName` khong bat buoc (mac dinh la `name`). `409` neu email da co tai khoan (dung API doi role ben duoi). Ghi `AdminActionLog` (`USER_CREATE`). Tra `201` kem user (co `sellerProfile`).
 
-### PATCH /admin/sellers/:id/subscription
+### PATCH /admin/users/:id/role
 
-Manual subscription management after admin confirms seller payment.
+Cap hoac thu hoi role seller cho tai khoan co san.
 
-Body:
+Body: `{ "role": "SELLER" | "BUYER", "shopName": "optional" }`
 
-```json
-{
-  "plan": "PREMIUM",
-  "expiresAt": "2026-10-21T00:00:00.000Z",
-  "note": "Premium monthly package paid by bank transfer"
-}
-```
+- `SELLER`: set role `SELLER`; tao `SellerProfile` mac dinh neu chua co, hoac kich hoat lai (`APPROVED`) neu truoc do bi thu hoi. Giu nguyen san pham/lich su cu.
+- `BUYER`: set role `BUYER`, `SellerProfile` chuyen `SUSPENDED` (khong xoa du lieu).
+- `409` neu user la admin hoac da co dung role do; `400` neu tu doi role cua chinh minh. Ghi `AdminActionLog` (`USER_GRANT_SELLER` / `USER_REVOKE_SELLER`) va `SellerStatusHistory`.
+- Khoa/mo khoa tai khoan van dung `PATCH /admin/users/:id/ban|unban`.
 
-Allowed plan:
-
-```txt
-FREE
-PREMIUM
-```
-
-If `plan=FREE`, backend clears `subscriptionExpiresAt`. If `plan=PREMIUM`, `expiresAt` can be omitted/null for no expiry or set to an ISO datetime.
 
 ## Users
 
@@ -357,72 +350,28 @@ If seller profile is not approved:
 }
 ```
 
-## Seller Premium Requests
+## Diem uy tin
 
-Seller gửi yêu cầu Premium từ:
+Moi tai khoan bat dau o 80 diem, tu dong tang/giam theo hanh vi (xem `API_FOR_FE.md`). Nguoi dung ai cung dang ban duoc khi du diem; admin chi can thiep khi can.
 
-```txt
-POST /api/seller/subscription-requests
-```
+### POST /admin/users/:id/reputation
 
-Admin kiểm tra chuyển khoản thủ công rồi duyệt/từ chối tại các endpoint dưới đây.
+Body: `{ "delta": -20, "reason": "Khieu nai tu nguoi mua" }` (`delta` nguyen khac 0, tu -100 den 100; bat buoc co `reason`). Diem bi chan trong 0..100. Ghi `reputation_events` (`ADMIN_ADJUST`) va `AdminActionLog` (`USER_REPUTATION_ADJUST`). Tra ve user kem `reputation` moi.
 
-### GET /admin/subscription-requests
+`PATCH /admin/users/:id/role` bay gio co nghia: `SELLER` = mo shop ho / mo khoa ban hang, `BUYER` = khoa ban hang (shop `SUSPENDED`, khong dang ban duoc du diem cao).
 
-Query:
+## Phi san
 
-```txt
-status=PENDING|APPROVED|REJECTED|ALL
-page=1
-limit=20
-sortBy=createdAt|reviewedAt|status|amount|durationMonths
-sortOrder=desc
-```
+Khong con goi Free/Premium. San giu tien cua buyer, khi don `COMPLETED` thi tru `PLATFORM_FEE_PERCENT`% (mac dinh 5%) tren `totalPrice` roi chuyen phan con lai cho seller. Phi duoc chot luc tao don, luu o `orders.platformFeeRate` / `platformFeeAmount` / `sellerPayoutAmount`.
 
-Mặc định nếu không truyền `status` thì trả `PENDING`.
+`GET /admin/stats/overview` tra them `platform_fees_total` (phi tren don `COMPLETED`) va `pending_payout_total` (tien con phai chuyen cho seller).
 
-### POST /admin/subscription-requests/:id/approve
+### POST /admin/orders/:id/payout
 
-Body optional:
+Admin ghi nhan **da chuyen khoan** phan tien (sau phi) cho seller. Chi ap dung khi `paymentStatus = PAID` va `status = COMPLETED`, chua co `payoutPaidAt`.
 
-```json
-{
-  "expiresAt": "2026-10-22T00:00:00.000Z",
-  "note": "Payment confirmed"
-}
-```
-
-Nếu không truyền `expiresAt`, backend tự cộng `durationMonths` vào ngày hiện tại hoặc ngày hết hạn Premium hiện tại nếu seller còn active Premium. Side effects:
-
-```txt
-seller_profiles.subscription_plan=PREMIUM
-seller_profiles.subscription_expires_at=computed expiry
-seller_subscription_requests.status=APPROVED
-AdminActionLog=SELLER_SUBSCRIPTION_REQUEST_APPROVE
-```
-
-### POST /admin/subscription-requests/:id/reject
-
-Body:
-
-```json
-{
-  "reason": "Payment not found"
-}
-```
-
-Side effects:
-
-```txt
-seller_subscription_requests.status=REJECTED
-seller_subscription_requests.rejectedReason=reason
-AdminActionLog=SELLER_SUBSCRIPTION_REQUEST_REJECT
-```
-
-## Seller Package Rules
-
-```txt
-FREE: tối đa 10 sản phẩm/tháng, không được tạo auction
-PREMIUM: đăng sản phẩm không giới hạn, được tạo auction
-ADMIN: bypass điều kiện auction để test/hỗ trợ
-```
+- `409` neu don chua hoan tat/chua thanh toan hoac da chuyen tien truoc do.
+- Set `payoutPaidAt`; don tao truoc khi co phi san duoc tinh bu fee/payout luc nay. Ghi `AdminActionLog` (`ORDER_PAYOUT`).
+- Seller phai co thong tin ngan hang day du (`bankName`, `bankAccountNumber`, `bankAccountName`) neu khong tra `409` + `missingBankInfo: true`.
+- Sau khi da chuyen tien thi `POST /admin/orders/:id/refund` tra `409`.
+- Don bi huy khi da thanh toan (seller huy) can admin `POST /admin/orders/:id/refund` de hoan tien cho buyer.
