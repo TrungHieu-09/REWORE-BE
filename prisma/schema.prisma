@@ -202,6 +202,7 @@ model User {
   productHolds               ProductHold[]
   walletTransactions         WalletTransaction[]
   walletWithdrawals          WalletWithdrawal[]
+  walletTopupRequests        WalletTopupRequest[]
   notifications              Notification[]
   conversationsAsBuyer       Conversation[]              @relation("ConversationBuyer")
   conversationsAsSeller      Conversation[]              @relation("ConversationSeller")
@@ -630,6 +631,30 @@ enum WalletWithdrawalStatus {
   PENDING
   COMPLETED
   REJECTED
+}
+
+enum WalletTopupStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model WalletTopupRequest {
+  id           String            @id @default(cuid())
+  userId       String
+  amount       Float
+  transferCode String            @map("transfer_code")
+  status       WalletTopupStatus @default(PENDING)
+  note         String?
+  reviewedBy   String?           @map("reviewed_by")
+  reviewedAt   DateTime?         @map("reviewed_at")
+  createdAt    DateTime          @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([status])
+  @@map("wallet_topup_requests")
 }
 
 // Ví của người bán: nạp tiền qua chuyển khoản vào tài khoản sàn, trừ phí sàn khi đăng bán.

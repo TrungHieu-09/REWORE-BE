@@ -1,13 +1,79 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 import { PLATFORM_FEE_PERCENT } from "./platform-fee";
+import { bankCodeFromName, vietQrUrl } from "./banks";
+import { PLATFORM_BANK_ACCOUNT } from "./seller-subscription";
+import { notify } from "./notifications";
 
-// Ví người bán: nạp tiền qua chuyển khoản vào tài khoản sàn (nội dung RWTOP-xxxxxxxx).
-// Mỗi món đăng bán bị trừ phí sàn (PLATFORM_FEE_PERCENT % giá) từ ví; món bị admin từ chối thì hoàn lại.
+// Ví REWORE: nạp/rút thủ công bằng mã VietQR & Admin xác nhận (không phụ thuộc webhook/env bắt buộc).
 export const TOPUP_MEMO_PREFIX = "RWTOP-";
 export const MIN_TOPUP = 10000;
 export const MIN_WITHDRAW = 50000;
 export const topupMemo = (userId: string) => `${TOPUP_MEMO_PREFIX}${userId.slice(-8).toUpperCase()}`;
+
+export const PLATFORM_WALLET_BANK = {
+  bankCode: process.env.PLATFORM_BANK_CODE?.trim() || PLATFORM_BANK_ACCOUNT.bankCode,
+  bankName: process.env.PLATFORM_BANK_NAME?.trim() || PLATFORM_BANK_ACCOUNT.bankName,
+  accountNumber: process.env.PLATFORM_BANK_ACCOUNT_NUMBER?.trim() || PLATFORM_BANK_ACCOUNT.accountNumber,
+  accountName: process.env.PLATFORM_BANK_ACCOUNT_NAME?.trim() || PLATFORM_BANK_ACCOUNT.accountName,
+};
+
+export const buildWalletTopupQrUrl = (amount: number, transferContent: string) => {
+  const code = PLATFORM_WALLET_BANK.bankCode || bankCodeFromName(PLATFORM_WALLET_BANK.bankName);
+  return vietQrUrl(
+    code,
+    PLATFORM_WALLET_BANK.accountNumber,
+    PLATFORM_WALLET_BANK.accountName,
+    amount,
+    transferContent
+  );
+};
+
+export const buildWithdrawalQrUrl = (bankName: string, accountNumber: string, accountName: string, amount: number, withdrawalId: string) => {
+  const memo = `RUT RW${withdrawalId.slice(-8).toUpperCase()}`;
+  const bankCode = bankCodeFromName(bankName);
+  return {
+    transferMemo: memo,
+    bankCode,
+    qrUrl: vietQrUrl(bankCode, accountNumber, accountName, amount, memo),
+  };
+};
+
+export const findAdminUserConversationId = async (userId: string) => {
+  const conv = await prisma.conversation.findFirst({
+    where: {
+      sellerId: userId,
+      productId: null,
+      buyer: { role: "ADMIN" },
+    },
+    orderBy: { lastMessageAt: "desc" },
+    select: { id: true },
+  });
+  return conv?.id ?? null;
+};
+
+export const notifyActiveAdmins = async (input: {
+  type: string;
+  title: string;
+  body: string;
+  link?: string;
+}) => {
+  const admins = await prisma.user.findMany({
+    where: { role: "ADMIN", isBanned: false },
+    select: { id: true },
+  });
+  await Promise.all(
+    admins.map((admin) =>
+      notify({
+        userId: admin.id,
+        type: input.type,
+        title: input.title,
+        body: input.body,
+        link: input.link,
+      })
+    )
+  );
+};
 
 export const listingFeeFor = (price: number) => Math.round((price * PLATFORM_FEE_PERCENT) / 100);
 
