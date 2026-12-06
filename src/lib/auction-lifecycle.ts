@@ -2,7 +2,7 @@ import { Prisma } from ".prisma/client";
 import { prisma } from "./prisma";
 import { calculateOrderFees } from "./order-fees";
 import { notify } from "./notifications";
-import { paidOrderFields, settleAuctionPayment } from "./wallet";
+import { paidOrderFields, refundAuctionEscrow, settleAuctionPayment } from "./wallet";
 
 type WinnerNotification = {
   buyerId: string;
@@ -49,8 +49,9 @@ export const finalizeAuction = async (auctionId: string) => {
     const winningBid = await tx.bid.findFirst({ where: { auctionId, isWinning: true }, orderBy: { amount: "desc" } });
 
     if (!winningBid) {
+      await refundAuctionEscrow(tx, { auctionId, title: auction.product?.title ?? "sản phẩm" });
       await tx.product.update({ where: { id: auction.productId }, data: { status: "ACTIVE", availabilityStatus: "available" } });
-      return tx.auction.update({ where: { id: auctionId }, data: { status: "ENDED", winnerId: null } });
+      return tx.auction.update({ where: { id: auctionId }, data: { status: "ENDED", winnerId: null, escrowUserId: null, escrowAmount: 0 } });
     }
 
     await tx.product.update({ where: { id: auction.productId }, data: { status: "SOLD", availabilityStatus: "sold" } });

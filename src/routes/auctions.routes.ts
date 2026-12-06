@@ -9,6 +9,7 @@ import { ensureSellerForListing, getSellerAccessContext } from "../lib/seller-ac
 import { notify } from "../lib/notifications";
 import { activateDueAuctions, finalizeAuction, finalizeExpiredAuctions } from "../lib/auction-lifecycle";
 import { countMonthlyAuctions, hasPremiumForAuction, PREMIUM_MONTHLY_AUCTION_LIMIT, PREMIUM_REQUIRED_MESSAGE } from "../lib/subscription";
+import { refundAuctionEscrow } from "../lib/wallet";
 
 const router = Router();
 
@@ -226,7 +227,11 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
     const auction = previous
       ? await prisma.$transaction(async (tx) => {
           await tx.bid.deleteMany({ where: { auctionId: previous.id } });
-          return tx.auction.update({ where: { id: previous.id }, data: { ...data, winnerId: null, createdAt: new Date() }, include: auctionInclude });
+          return tx.auction.update({
+            where: { id: previous.id },
+            data: { ...data, winnerId: null, escrowUserId: null, escrowAmount: 0, createdAt: new Date() },
+            include: auctionInclude,
+          });
         })
       : await prisma.auction.create({ data, include: auctionInclude });
 
@@ -301,9 +306,34 @@ router.patch("/:id/cancel", authenticate, async (req: Request, res: Response, ne
     if (auction.status === "ENDED" || auction.status === "CANCELLED") {
       res.status(400).json({ success: false, message: "Phiên đấu giá đã kết thúc hoặc đã bị hủy" }); return;
     }
-    const updated = await prisma.auction.update({ where: { id: auctionId }, data: { status: "CANCELLED" } });
-    // Revert product status
-    await prisma.product.update({ where: { id: auction.productId }, data: { status: "ACTIVE", availabilityStatus: "available" } });
+
+    const { updated, refunded } = await prisma.$transaction(async (tx) => {
+      const product = await tx.product.findUnique({ where: { id: auction.productId }, select: { title: true } });
+      const title = product?.title ?? "sản phẩm";
+      const rel = await refundAuctionEscrow(tx, {
+        auctionId,
+        title,
+        reason: `Hoàn tiền cược vì phiên đấu giá "${title}" bị huỷ`,
+      });
+      await tx.bid.updateMany({ where: { auctionId, isWinning: true }, data: { isWinning: false } });
+      const nextAuction = await tx.auction.update({
+        where: { id: auctionId },
+        data: { status: "CANCELLED", escrowUserId: null, escrowAmount: 0 },
+      });
+      await tx.product.update({ where: { id: auction.productId }, data: { status: "ACTIVE", availabilityStatus: "available" } });
+      return { updated: nextAuction, refunded: rel ? { ...rel, title } : null };
+    });
+
+    if (refunded) {
+      void notify({
+        userId: refunded.userId,
+        type: "AUCTION_CANCEL_REFUND",
+        title: "Hoàn tiền cược đấu giá",
+        body: `Phiên "${refunded.title}" đã bị huỷ. ${refunded.amount.toLocaleString("vi-VN")} ₫ đã được hoàn lại vào ví của bạn.`,
+        link: "/wallet",
+      });
+    }
+
     res.json({ success: true, message: "Phiên đấu giá đã bị hủy", data: updated });
   } catch (err) { next(err); }
 });

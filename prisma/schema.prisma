@@ -373,6 +373,8 @@ model Auction {
   endTime      DateTime
   status       AuctionStatus @default(UPCOMING)
   winnerId     String?
+  escrowUserId String?       @map("escrow_user_id")
+  escrowAmount Float         @default(0) @map("escrow_amount")
   createdAt    DateTime      @default(now())
   updatedAt    DateTime      @updatedAt
 
@@ -623,6 +625,8 @@ enum WalletTransactionType {
   WITHDRAWAL_REFUND
   AUCTION_FORFEIT
   AUCTION_COMPENSATION
+  AUCTION_HOLD
+  AUCTION_REFUND
   AUCTION_PAYMENT
   AUCTION_SALE
 }

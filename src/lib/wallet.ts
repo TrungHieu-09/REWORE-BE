@@ -82,7 +82,18 @@ type Tx = Prisma.TransactionClient;
 const record = async (
   tx: Tx,
   userId: string,
-  type: "TOPUP" | "LISTING_FEE" | "LISTING_REFUND" | "WITHDRAWAL" | "WITHDRAWAL_REFUND" | "AUCTION_FORFEIT" | "AUCTION_COMPENSATION" | "AUCTION_PAYMENT" | "AUCTION_SALE",
+  type:
+    | "TOPUP"
+    | "LISTING_FEE"
+    | "LISTING_REFUND"
+    | "WITHDRAWAL"
+    | "WITHDRAWAL_REFUND"
+    | "AUCTION_FORFEIT"
+    | "AUCTION_COMPENSATION"
+    | "AUCTION_HOLD"
+    | "AUCTION_REFUND"
+    | "AUCTION_PAYMENT"
+    | "AUCTION_SALE",
   delta: number,
   extra: { refId?: string; externalRef?: string; note?: string }
 ) => {
@@ -91,6 +102,8 @@ const record = async (
     data: { userId, type, amount: delta, balanceAfter: user.walletBalance, ...extra },
   });
 };
+
+export const recordWalletDelta = record;
 
 export const creditTopup = (tx: Tx, userId: string, amount: number, externalRef: string | undefined, note: string) =>
   record(tx, userId, "TOPUP", amount, { externalRef, note });
@@ -126,14 +139,22 @@ export const DEPOSIT_PERCENT = AUCTION_ESCROW ? 100 : Number(process.env.AUCTION
 export const MIN_DEPOSIT = 10000;
 export const depositFor = (amount: number) => (AUCTION_ESCROW ? Math.round(amount) : DEPOSIT_PERCENT > 0 ? Math.max(MIN_DEPOSIT, Math.round((amount * DEPOSIT_PERCENT) / 100)) : 0);
 
-// Tiền cọc đang bị giữ: các giá đang dẫn đầu ở phiên còn diễn ra + đơn đấu giá thắng chưa thanh toán.
-export const getLockedDeposit = async (userId: string, excludeAuctionId?: string) => {
+// Tiền cọc đang bị giữ theo cơ chế cũ (khi chưa trừ trực tiếp qua escrowAmount) + đơn đấu giá thắng chưa thanh toán.
+export const getLockedDeposit = async (userId: string, excludeAuctionId?: string, client: Tx | typeof prisma = prisma) => {
   const [leading, unpaid] = await Promise.all([
-    prisma.bid.findMany({
-      where: { bidderId: userId, isWinning: true, auction: { status: "LIVE", ...(excludeAuctionId ? { id: { not: excludeAuctionId } } : {}) } },
+    client.bid.findMany({
+      where: {
+        bidderId: userId,
+        isWinning: true,
+        auction: {
+          status: "LIVE",
+          escrowAmount: { lte: 0 },
+          ...(excludeAuctionId ? { id: { not: excludeAuctionId } } : {}),
+        },
+      },
       select: { amount: true },
     }),
-    prisma.order.findMany({
+    client.order.findMany({
       where: { buyerId: userId, auctionId: { not: null }, status: "PENDING", paymentStatus: "UNPAID" },
       select: { totalPrice: true },
     }),
@@ -141,14 +162,49 @@ export const getLockedDeposit = async (userId: string, excludeAuctionId?: string
   return leading.reduce((sum, bid) => sum + depositFor(bid.amount), 0) + unpaid.reduce((sum, order) => sum + depositFor(order.totalPrice), 0);
 };
 
+// Tổng tiền người dùng đang tạm giữ trong các phiên đấu giá LIVE (đã trừ khỏi walletBalance khi ra giá).
+export const getActiveEscrowHeld = async (userId: string) => {
+  const active = await prisma.auction.findMany({
+    where: { status: "LIVE", escrowUserId: userId, escrowAmount: { gt: 0 } },
+    select: { escrowAmount: true },
+  });
+  return active.reduce((sum, a) => sum + Math.max(0, a.escrowAmount), 0);
+};
+
 export const getWalletSummary = async (userId: string, take = 30) => {
-  const [user, transactions, locked] = await Promise.all([
+  const [user, transactions, legacyLocked, activeEscrow] = await Promise.all([
     prisma.user.findUnique({ where: { id: userId }, select: { walletBalance: true } }),
     prisma.walletTransaction.findMany({ where: { userId }, orderBy: { createdAt: "desc" }, take }),
     getLockedDeposit(userId),
+    getActiveEscrowHeld(userId),
   ]);
   const balance = user?.walletBalance ?? 0;
-  return { balance, locked, available: Math.max(0, balance - locked), transactions };
+  return {
+    balance,
+    locked: legacyLocked,
+    heldInAuctions: legacyLocked + activeEscrow,
+    available: Math.max(0, balance - legacyLocked),
+    transactions,
+  };
+};
+
+// Hoàn trả tiền cược đang giữ của phiên đấu giá về ví người đặt (khi phiên bị huỷ hoặc kết thúc không hợp lệ).
+export const refundAuctionEscrow = async (tx: Tx, input: { auctionId: string; title: string; reason?: string }) => {
+  const auction = await tx.auction.findUnique({
+    where: { id: input.auctionId },
+    select: { escrowUserId: true, escrowAmount: true },
+  });
+  if (!auction?.escrowUserId || auction.escrowAmount <= 0) return null;
+  const released = await tx.auction.updateMany({
+    where: { id: input.auctionId, escrowUserId: auction.escrowUserId, escrowAmount: { gt: 0 } },
+    data: { escrowUserId: null, escrowAmount: 0 },
+  });
+  if (released.count !== 1) return null;
+  await record(tx, auction.escrowUserId, "AUCTION_REFUND", auction.escrowAmount, {
+    refId: input.auctionId,
+    note: input.reason ?? `Hoàn tiền cược đấu giá "${input.title}"`,
+  });
+  return { userId: auction.escrowUserId, amount: auction.escrowAmount };
 };
 
 // Người thắng đấu giá không thanh toán: trừ cọc từ ví người thắng (tối đa số dư đang có) và bồi thường cho người bán.
@@ -198,15 +254,65 @@ export const completeWithdrawal = async (tx: Tx, id: string, adminId: string, no
   return found.count === 1 ? tx.walletWithdrawal.findUniqueOrThrow({ where: { id } }) : null;
 };
 
-// Kết thúc phiên: chuyển tiền người thắng sang ví người bán. Trả true nếu đã thanh toán xong (đơn ở trạng thái đã thanh toán).
+// Kết thúc phiên: dùng tiền đã tạm giữ (hoặc trừ bổ sung nếu thiếu) để thanh toán cho người bán.
 export const settleAuctionPayment = async (tx: Tx, input: { buyerId: string; sellerId: string; auctionId: string; amount: number; title: string }) => {
-  if (!AUCTION_ESCROW || input.amount <= 0) return false;
-  const debited = await tx.user.updateMany({ where: { id: input.buyerId, walletBalance: { gte: input.amount } }, data: { walletBalance: { decrement: input.amount } } });
-  if (debited.count !== 1) return false;
-  const buyer = await tx.user.findUniqueOrThrow({ where: { id: input.buyerId }, select: { walletBalance: true } });
-  await tx.walletTransaction.create({
-    data: { userId: input.buyerId, type: "AUCTION_PAYMENT", amount: -input.amount, balanceAfter: buyer.walletBalance, refId: input.auctionId, note: `Thắng đấu giá "${input.title}"` },
+  const auction = await tx.auction.findUnique({
+    where: { id: input.auctionId },
+    select: { escrowUserId: true, escrowAmount: true },
   });
+
+  if (auction?.escrowUserId && auction.escrowUserId !== input.buyerId && auction.escrowAmount > 0) {
+    await record(tx, auction.escrowUserId, "AUCTION_REFUND", auction.escrowAmount, {
+      refId: input.auctionId,
+      note: `Hoàn tiền cược đấu giá "${input.title}"`,
+    });
+    await tx.auction.update({ where: { id: input.auctionId }, data: { escrowUserId: null, escrowAmount: 0 } });
+  }
+
+  const alreadyEscrowed = auction?.escrowUserId === input.buyerId ? Math.max(0, auction.escrowAmount) : 0;
+
+  if (!AUCTION_ESCROW || input.amount <= 0) {
+    if (alreadyEscrowed > 0) {
+      await record(tx, input.buyerId, "AUCTION_REFUND", alreadyEscrowed, {
+        refId: input.auctionId,
+        note: `Hoàn tiền cọc khi tạo đơn thanh toán đấu giá "${input.title}"`,
+      });
+      await tx.auction.update({ where: { id: input.auctionId }, data: { escrowUserId: null, escrowAmount: 0 } });
+    }
+    return false;
+  }
+
+  const remainingToDebit = Math.max(0, input.amount - alreadyEscrowed);
+  const excessToRefund = Math.max(0, alreadyEscrowed - input.amount);
+
+  if (remainingToDebit > 0) {
+    const debited = await tx.user.updateMany({
+      where: { id: input.buyerId, walletBalance: { gte: remainingToDebit } },
+      data: { walletBalance: { decrement: remainingToDebit } },
+    });
+    if (debited.count !== 1) return false;
+    const buyer = await tx.user.findUniqueOrThrow({ where: { id: input.buyerId }, select: { walletBalance: true } });
+    await tx.walletTransaction.create({
+      data: {
+        userId: input.buyerId,
+        type: "AUCTION_PAYMENT",
+        amount: -remainingToDebit,
+        balanceAfter: buyer.walletBalance,
+        refId: input.auctionId,
+        note: `Thắng đấu giá "${input.title}"`,
+      },
+    });
+  } else if (excessToRefund > 0) {
+    await record(tx, input.buyerId, "AUCTION_REFUND", excessToRefund, {
+      refId: input.auctionId,
+      note: `Hoàn phần dư cược đấu giá "${input.title}"`,
+    });
+  }
+
+  if (alreadyEscrowed > 0) {
+    await tx.auction.update({ where: { id: input.auctionId }, data: { escrowUserId: null, escrowAmount: 0 } });
+  }
+
   await record(tx, input.sellerId, "AUCTION_SALE", input.amount, { refId: input.auctionId, note: `Bán đấu giá "${input.title}"` });
   return true;
 };

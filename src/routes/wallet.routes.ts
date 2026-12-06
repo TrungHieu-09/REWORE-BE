@@ -45,6 +45,7 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
       data: {
         balance: summary.balance,
         locked: summary.locked,
+        heldInAuctions: summary.heldInAuctions,
         available: summary.available,
         depositPercent: DEPOSIT_PERCENT,
         feePercent: PLATFORM_FEE_PERCENT,
@@ -296,7 +297,15 @@ router.post("/withdrawals", async (req: Request, res: Response, next: NextFuncti
 router.get("/balance", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const summary = await getWalletSummary(req.user!.userId, 1);
-    res.json({ success: true, data: { balance: summary.balance, locked: summary.locked, available: summary.available } });
+    res.json({
+      success: true,
+      data: {
+        balance: summary.balance,
+        locked: summary.locked,
+        heldInAuctions: summary.heldInAuctions,
+        available: summary.available,
+      },
+    });
   } catch (err) {
     next(err);
   }
