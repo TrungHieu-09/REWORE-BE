@@ -77,7 +77,7 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
           transferContent: memo,
           amount,
           qrUrl: amount > 0 && bank.accountNumber ? buildWalletTopupQrUrl(amount, memo) : "",
-          autoDetect: false,
+          autoDetect: Boolean(process.env.SEPAY_API_KEY?.trim()),
         },
       },
     });

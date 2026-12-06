@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
-const AUCTION_MIN_MINUTES = Number(process.env.AUCTION_MIN_MINUTES) > 0 ? Number(process.env.AUCTION_MIN_MINUTES) : 1;
-const AUCTION_MAX_HOURS = Number(process.env.AUCTION_MAX_HOURS) > 0 ? Number(process.env.AUCTION_MAX_HOURS) : 168;
+const AUCTION_MIN_MINUTES = Number(process.env.AUCTION_MIN_MINUTES) > 0 ? Number(process.env.AUCTION_MIN_MINUTES) : 30;
+const AUCTION_MAX_HOURS = Number(process.env.AUCTION_MAX_HOURS) > 0 ? Number(process.env.AUCTION_MAX_HOURS) : 3;
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { formatProductSeller, formatPublicSeller, publicSellerSelect } from "../lib/public-seller";
