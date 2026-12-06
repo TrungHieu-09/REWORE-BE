@@ -2,7 +2,7 @@ import { Prisma } from ".prisma/client";
 import { prisma } from "./prisma";
 import { calculateOrderFees } from "./order-fees";
 import { notify } from "./notifications";
-import { paidOrderFields, refundAuctionEscrow, settleAuctionPayment } from "./wallet";
+import { getAuctionHolds, paidOrderFields, refundAuctionEscrow, settleAuctionPayment } from "./wallet";
 
 type WinnerNotification = {
   buyerId: string;
@@ -39,12 +39,17 @@ const openWinnerConversation = async (
  */
 export const finalizeAuction = async (auctionId: string) => {
   let winnerNotice: WinnerNotification | null = null;
+  let loserRefunds: Array<{ userId: string; amount: number; title: string }> = [];
   const result = await prisma.$transaction(async (tx) => {
     const auction = await tx.auction.findUnique({ where: { id: auctionId }, include: { product: true } });
 
     if (!auction) return null;
     if (auction.status === "ENDED" || auction.status === "CANCELLED") return auction;
     if (auction.endTime > new Date()) return auction;
+
+    // Chiếm phiên trước khi xử lý tiền để hai tiến trình cùng kết thúc một phiên không hoàn tiền hai lần.
+    const claimed = await tx.auction.updateMany({ where: { id: auctionId, status: { in: ["LIVE", "UPCOMING"] } }, data: { status: "ENDED" } });
+    if (claimed.count !== 1) return auction;
 
     const winningBid = await tx.bid.findFirst({ where: { auctionId, isWinning: true }, orderBy: { amount: "desc" } });
 
@@ -58,6 +63,10 @@ export const finalizeAuction = async (auctionId: string) => {
 
     const title = auction.product?.title ?? "sản phẩm";
     const existingOrder = await tx.order.findUnique({ where: { auctionId }, select: { id: true } });
+    if (!existingOrder) {
+      const holds = await getAuctionHolds(tx, auctionId);
+      loserRefunds = [...holds].filter(([userId]) => userId !== winningBid.bidderId).map(([userId, amount]) => ({ userId, amount, title }));
+    }
     const paid = existingOrder
       ? false
       : await settleAuctionPayment(tx, { buyerId: winningBid.bidderId, sellerId: auction.sellerId, auctionId, amount: winningBid.amount, title });
@@ -92,6 +101,16 @@ export const finalizeAuction = async (auctionId: string) => {
 
     return tx.auction.update({ where: { id: auctionId }, data: { status: "ENDED", winnerId: winningBid.bidderId } });
   });
+
+  for (const r of loserRefunds) {
+    void notify({
+      userId: r.userId,
+      type: "AUCTION_LOST_REFUND",
+      title: "Phiên đấu giá đã kết thúc — Tiền cược đã hoàn về ví",
+      body: `Bạn không thắng phiên "${r.title}". Hệ thống đã hoàn lại ${r.amount.toLocaleString("vi-VN")} ₫ vào ví của bạn.`,
+      link: "/wallet",
+    });
+  }
 
   if (winnerNotice) {
     const info = winnerNotice as WinnerNotification;

@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
-import { AUCTION_ESCROW, depositFor, DEPOSIT_PERCENT, getLockedDeposit, recordWalletDelta } from "../lib/wallet";
+import { AUCTION_ESCROW, depositFor, DEPOSIT_PERCENT, getLockedDeposit, getUserAuctionHeld } from "../lib/wallet";
 import { authenticate, blockSellerBuying } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { notify } from "../lib/notifications";
@@ -121,11 +121,11 @@ router.post("/", authenticate, blockSellerBuying, async (req: Request, res: Resp
         });
       }
 
-      // Tiền cược: trừ phần chênh từ ví nếu đang dẫn đầu phiên này (vd đã giữ 500k, nâng 550k chỉ trừ thêm 50k).
-      // Nếu người khác vượt giá, hệ thống hoàn trả ngay toàn bộ tiền đã giữ của người trước về ví.
+      // Tiền cược: mỗi người giữ số tiền mình đã đặt trong phiên, kể cả khi bị vượt giá.
+      // Ra giá tiếp chỉ trừ thêm phần chênh (vd đã giữ 210k, ra giá 230k chỉ trừ thêm 20k).
+      // Hết phiên: người thắng dùng số đã giữ để thanh toán, người thua được hoàn lại toàn bộ.
       const targetDeposit = depositFor(amount);
-      const alreadyHeld =
-        auction.escrowUserId === userId ? Math.max(0, Math.round(Number(auction.escrowAmount || 0))) : 0;
+      const alreadyHeld = await getUserAuctionHeld(tx, userId, auctionId);
       const extraToHold = Math.max(0, targetDeposit - alreadyHeld);
 
       const [wallet, legacyLockedElsewhere] = await Promise.all([
@@ -140,7 +140,7 @@ router.post("/", authenticate, blockSellerBuying, async (req: Request, res: Resp
           alreadyHeld > 0
             ? `Bạn đã đặt giữ ${alreadyHeld.toLocaleString("vi-VN")}₫ trong phiên này. Để nâng lên ${amount.toLocaleString("vi-VN")}₫ cần trừ thêm ${extraToHold.toLocaleString("vi-VN")}₫ từ ví (khả dụng: ${available.toLocaleString("vi-VN")}₫, còn thiếu: ${shortfall.toLocaleString("vi-VN")}₫).`
             : AUCTION_ESCROW
-            ? `Cần có đủ ${extraToHold.toLocaleString("vi-VN")}₫ trong Ví của tôi để ra giá này (tiền được tạm giữ từ ví đến khi có người vượt giá hoặc phiên kết thúc). Số dư khả dụng của bạn: ${available.toLocaleString("vi-VN")}₫.`
+            ? `Cần có đủ ${extraToHold.toLocaleString("vi-VN")}₫ trong Ví của tôi để ra giá này (tiền được giữ trong phiên; bị vượt giá vẫn giữ để bạn chỉ cần nộp thêm phần chênh, không thắng thì hoàn khi phiên kết thúc). Số dư khả dụng của bạn: ${available.toLocaleString("vi-VN")}₫.`
             : `Cần có sẵn tiền cọc ${DEPOSIT_PERCENT}% (${extraToHold.toLocaleString("vi-VN")}₫) trong Ví của tôi để ra giá này. Số dư khả dụng của bạn: ${available.toLocaleString("vi-VN")}₫.`;
 
         throw new BidRejectedError(402, {
@@ -188,14 +188,11 @@ router.post("/", authenticate, blockSellerBuying, async (req: Request, res: Resp
         });
       }
 
-      let outbidRefund: { userId: string; amount: number; title: string } | null = null;
-      const previousEscrowAmount = Math.max(0, Math.round(Number(auction.escrowAmount || 0)));
-      if (auction.escrowUserId && auction.escrowUserId !== userId && previousEscrowAmount > 0) {
-        await recordWalletDelta(tx, auction.escrowUserId, "AUCTION_REFUND", previousEscrowAmount, {
-          refId: auctionId,
-          note: `Hoàn tiền cược do có người trả giá cao hơn ở "${title}"`,
-        });
-        outbidRefund = { userId: auction.escrowUserId, amount: previousEscrowAmount, title };
+      // Người đang dẫn đầu bị vượt: tiền vẫn giữ trong phiên, báo cho họ biết cần nộp thêm bao nhiêu để vượt lại.
+      let outbid: { userId: string; held: number; title: string } | null = null;
+      const previousLeader = await tx.bid.findFirst({ where: { auctionId, isWinning: true }, select: { bidderId: true } });
+      if (previousLeader && previousLeader.bidderId !== userId) {
+        outbid = { userId: previousLeader.bidderId, held: await getUserAuctionHeld(tx, previousLeader.bidderId, auctionId), title };
       }
 
       // Đánh dấu mọi bid dẫn đầu trước đó (của người khác lẫn của chính mình) thành false.
@@ -218,16 +215,17 @@ router.post("/", authenticate, blockSellerBuying, async (req: Request, res: Resp
 
       await tx.user.update({ where: { id: userId }, data: { totalBids: { increment: 1 } } });
 
-      return { bid, extraHeld: extraToHold, totalHeld: targetDeposit, outbidRefund };
+      return { bid, extraHeld: extraToHold, totalHeld: targetDeposit, outbid, nextMin: amount + auction.minIncrement };
     });
 
-    if (result.outbidRefund) {
-      const refunded = result.outbidRefund;
+    if (result.outbid) {
+      const o = result.outbid;
+      const extra = Math.max(0, depositFor(result.nextMin) - o.held);
       void notify({
-        userId: refunded.userId,
-        type: "AUCTION_OUTBID_REFUND",
-        title: "Bạn đã bị vượt giá — Tiền cược đã hoàn về ví",
-        body: `Có người vừa trả giá cao hơn ở "${refunded.title}". Hệ thống đã hoàn lại ${refunded.amount.toLocaleString("vi-VN")} ₫ vào ví của bạn.`,
+        userId: o.userId,
+        type: "AUCTION_OUTBID",
+        title: "Bạn đã bị vượt giá",
+        body: `Có người vừa trả ${amount.toLocaleString("vi-VN")} ₫ ở "${o.title}". Bạn đang giữ ${o.held.toLocaleString("vi-VN")} ₫ trong phiên — chỉ cần nộp thêm ${extra.toLocaleString("vi-VN")} ₫ để ra giá ${result.nextMin.toLocaleString("vi-VN")} ₫. Nếu không thắng, tiền sẽ được hoàn khi phiên kết thúc.`,
         link: `/auctions/live?id=${encodeURIComponent(auctionId)}`,
       });
     }
@@ -243,6 +241,27 @@ router.post("/", authenticate, blockSellerBuying, async (req: Request, res: Resp
       res.status(err.status).json(err.payload);
       return;
     }
+    next(err);
+  }
+});
+
+/**
+ * @openapi
+ * /api/bids/auction/{auctionId}/held:
+ *   get:
+ *     tags: [Bids]
+ *     summary: Số tiền người dùng hiện tại đang giữ trong phiên đấu giá
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: "{ held }"
+ */
+router.get("/auction/:auctionId/held", authenticate, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const held = await getUserAuctionHeld(prisma, req.user!.userId, String(req.params.auctionId));
+    res.json({ success: true, data: { held } });
+  } catch (err) {
     next(err);
   }
 });

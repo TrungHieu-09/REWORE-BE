@@ -321,15 +321,15 @@ router.patch("/:id/cancel", authenticate, async (req: Request, res: Response, ne
         data: { status: "CANCELLED", escrowUserId: null, escrowAmount: 0 },
       });
       await tx.product.update({ where: { id: auction.productId }, data: { status: "ACTIVE", availabilityStatus: "available" } });
-      return { updated: nextAuction, refunded: rel ? { ...rel, title } : null };
+      return { updated: nextAuction, refunded: rel.map((r) => ({ ...r, title })) };
     });
 
-    if (refunded) {
+    for (const r of refunded) {
       void notify({
-        userId: refunded.userId,
+        userId: r.userId,
         type: "AUCTION_CANCEL_REFUND",
         title: "Hoàn tiền cược đấu giá",
-        body: `Phiên "${refunded.title}" đã bị huỷ. ${refunded.amount.toLocaleString("vi-VN")} ₫ đã được hoàn lại vào ví của bạn.`,
+        body: `Phiên "${r.title}" đã bị huỷ. ${r.amount.toLocaleString("vi-VN")} ₫ đã được hoàn lại vào ví của bạn.`,
         link: "/wallet",
       });
     }
