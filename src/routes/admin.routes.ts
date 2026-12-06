@@ -17,14 +17,7 @@ import {
   SellerProfileStatus,
 } from ".prisma/client";
 import { authenticate, requireRole } from "../middleware/auth.middleware";
-import {
-  buildWithdrawalQrUrl,
-  completeWithdrawal,
-  creditTopup,
-  findAdminUserConversationId,
-  refundListingFee,
-  rejectWithdrawal,
-} from "../lib/wallet";
+import { completeWithdrawal, creditTopup, refundListingFee, rejectWithdrawal } from "../lib/wallet";
 import { bankCodeFromName, vietQrUrl } from "../lib/banks";
 import { notify } from "../lib/notifications";
 import { createAdminActionLog } from "../lib/admin-action-log";
@@ -2476,215 +2469,7 @@ router.post("/wallets/credit", async (req: Request, res: Response, next: NextFun
   }
 });
 
-// ─── Yêu cầu nạp tiền thủ công vào ví (User/Seller quét QR -> Admin duyệt) ───
-router.get("/topup-requests", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const raw = String(req.query.status ?? "").toUpperCase();
-    const status = ["PENDING", "APPROVED", "REJECTED"].includes(raw)
-      ? (raw as "PENDING" | "APPROVED" | "REJECTED")
-      : undefined;
-
-    const items = await prisma.walletTopupRequest.findMany({
-      where: status ? { status } : {},
-      orderBy: { createdAt: "desc" },
-      take: 60,
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-            walletBalance: true,
-            sellerProfile: { select: { shopName: true } },
-          },
-        },
-      },
-    });
-
-    const userIds = Array.from(new Set(items.map((item) => item.userId)));
-    const adminConvs = userIds.length
-      ? await prisma.conversation.findMany({
-          where: { sellerId: { in: userIds }, productId: null, buyer: { role: "ADMIN" } },
-          orderBy: { lastMessageAt: "desc" },
-          select: { id: true, sellerId: true },
-        })
-      : [];
-    const convByUser = new Map<string, string>();
-    for (const c of adminConvs) {
-      if (!convByUser.has(c.sellerId)) convByUser.set(c.sellerId, c.id);
-    }
-
-    res.json({
-      success: true,
-      data: items.map((item) => ({
-        ...item,
-        conversationId: convByUser.get(item.userId) ?? null,
-      })),
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-router.post("/topup-requests/:id/approve", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const id = String(req.params.id);
-    const existing = await prisma.walletTopupRequest.findUnique({
-      where: { id },
-      include: { user: { select: { id: true, name: true, role: true } } },
-    });
-    if (!existing) {
-      res.status(404).json({ success: false, message: "Không tìm thấy yêu cầu nạp ví" });
-      return;
-    }
-    if (existing.status !== "PENDING") {
-      res.status(409).json({ success: false, message: "Yêu cầu nạp ví này đã được xử lý trước đó" });
-      return;
-    }
-
-    const result = await prisma.$transaction(async (tx) => {
-      const claimed = await tx.walletTopupRequest.updateMany({
-        where: { id, status: "PENDING" },
-        data: { status: "APPROVED", reviewedBy: req.user!.userId, reviewedAt: new Date() },
-      });
-      if (claimed.count !== 1) return null;
-
-      const entry = await creditTopup(
-        tx,
-        existing.userId,
-        existing.amount,
-        undefined,
-        `Admin xác nhận nạp ví (${existing.transferCode})`
-      );
-      await createAdminActionLog(tx, {
-        adminId: req.user!.userId,
-        actionType: "WALLET_TOPUP_APPROVE",
-        targetType: "WALLET_TOPUP_REQUEST",
-        targetId: id,
-        note: `+${existing.amount}đ (${existing.transferCode})`,
-      });
-
-      const updated = await tx.walletTopupRequest.findUniqueOrThrow({ where: { id } });
-
-      await appendAdminSellerMessage(tx, {
-        sellerUserId: existing.userId,
-        senderId: req.user!.userId,
-        senderRole: "ADMIN",
-        body: [
-          `[TOPUP_REQ:${id}]`,
-          `[Đã duyệt nạp tiền vào ví]`,
-          `Số tiền: +${existing.amount.toLocaleString("vi-VN")} ₫`,
-          `Nội dung CK: ${existing.transferCode}`,
-          `Số dư ví hiện tại: ${entry.balanceAfter.toLocaleString("vi-VN")} ₫. Bạn có thể tham gia đấu giá ngay!`,
-        ].join("\n"),
-      });
-
-      return { updated, balanceAfter: entry.balanceAfter };
-    });
-
-    if (!result) {
-      res.status(409).json({ success: false, message: "Yêu cầu nạp ví này đã được xử lý trước đó" });
-      return;
-    }
-
-    const walletLink = existing.user.role === "SELLER" ? "/seller/wallet" : "/wallet";
-    void notify({
-      userId: existing.userId,
-      type: "WALLET_TOPUP_APPROVED",
-      title: "Nạp ví thành công",
-      body: `Admin đã xác nhận +${existing.amount.toLocaleString("vi-VN")} ₫ vào ví của bạn.`,
-      link: walletLink,
-    });
-
-    res.json({
-      success: true,
-      message: `Đã xác nhận cộng ${existing.amount.toLocaleString("vi-VN")}₫ vào ví của ${existing.user.name}.`,
-      data: { ...result.updated, balanceAfter: result.balanceAfter },
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-router.post("/topup-requests/:id/reject", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsed = reasonSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ success: false, message: "Vui lòng nhập lý do từ chối" });
-      return;
-    }
-
-    const id = String(req.params.id);
-    const existing = await prisma.walletTopupRequest.findUnique({
-      where: { id },
-      include: { user: { select: { id: true, name: true, role: true } } },
-    });
-    if (!existing) {
-      res.status(404).json({ success: false, message: "Không tìm thấy yêu cầu nạp ví" });
-      return;
-    }
-    if (existing.status !== "PENDING") {
-      res.status(409).json({ success: false, message: "Yêu cầu nạp ví này đã được xử lý trước đó" });
-      return;
-    }
-
-    const updated = await prisma.$transaction(async (tx) => {
-      const claimed = await tx.walletTopupRequest.updateMany({
-        where: { id, status: "PENDING" },
-        data: {
-          status: "REJECTED",
-          note: parsed.data.reason,
-          reviewedBy: req.user!.userId,
-          reviewedAt: new Date(),
-        },
-      });
-      if (claimed.count !== 1) return null;
-
-      await createAdminActionLog(tx, {
-        adminId: req.user!.userId,
-        actionType: "WALLET_TOPUP_REJECT",
-        targetType: "WALLET_TOPUP_REQUEST",
-        targetId: id,
-        note: parsed.data.reason,
-      });
-
-      await appendAdminSellerMessage(tx, {
-        sellerUserId: existing.userId,
-        senderId: req.user!.userId,
-        senderRole: "ADMIN",
-        body: [
-          `[TOPUP_REQ:${id}]`,
-          `[Từ chối yêu cầu nạp ví]`,
-          `Số tiền: ${existing.amount.toLocaleString("vi-VN")} ₫ (${existing.transferCode})`,
-          `Lý do: ${parsed.data.reason}`,
-        ].join("\n"),
-      });
-
-      return tx.walletTopupRequest.findUniqueOrThrow({ where: { id } });
-    });
-
-    if (!updated) {
-      res.status(409).json({ success: false, message: "Yêu cầu nạp ví này đã được xử lý trước đó" });
-      return;
-    }
-
-    const walletLink = existing.user.role === "SELLER" ? "/seller/wallet" : "/wallet";
-    void notify({
-      userId: existing.userId,
-      type: "WALLET_TOPUP_REJECTED",
-      title: "Yêu cầu nạp ví bị từ chối",
-      body: `Lý do: ${parsed.data.reason}`,
-      link: walletLink,
-    });
-
-    res.json({ success: true, message: "Đã từ chối yêu cầu nạp ví.", data: updated });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// ─── Yêu cầu rút tiền từ ví (User / Seller) ───
+// ─── Yêu cầu rút tiền từ ví người bán ───
 router.get("/withdrawals", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const raw = String(req.query.status ?? "").toUpperCase();
@@ -2693,30 +2478,13 @@ router.get("/withdrawals", async (req: Request, res: Response, next: NextFunctio
       where: status ? { status } : {},
       orderBy: { createdAt: "desc" },
       take: 50,
-      include: { user: { select: { id: true, name: true, email: true, role: true, sellerProfile: { select: { shopName: true } } } } },
+      include: { user: { select: { id: true, name: true, email: true, sellerProfile: { select: { shopName: true } } } } },
     });
-
-    const userIds = Array.from(new Set(data.map((item) => item.userId)));
-    const adminConvs = userIds.length
-      ? await prisma.conversation.findMany({
-          where: { sellerId: { in: userIds }, productId: null, buyer: { role: "ADMIN" } },
-          orderBy: { lastMessageAt: "desc" },
-          select: { id: true, sellerId: true },
-        })
-      : [];
-    const convByUser = new Map<string, string>();
-    for (const c of adminConvs) {
-      if (!convByUser.has(c.sellerId)) convByUser.set(c.sellerId, c.id);
-    }
-
-    // Mã VietQR có sẵn số tiền, tài khoản người dùng/shop và nội dung để admin quét chuyển trả.
+    // Mã VietQR có sẵn số tiền, tài khoản người bán và nội dung để admin quét là chuyển.
     const withQr = data.map((item) => {
-      const qr = buildWithdrawalQrUrl(item.bankName, item.accountNumber, item.accountName, item.amount, item.id);
-      return {
-        ...item,
-        ...qr,
-        conversationId: convByUser.get(item.userId) ?? null,
-      };
+      const memo = `RUT RW${item.id.slice(-8)}`;
+      const bankCode = bankCodeFromName(item.bankName);
+      return { ...item, transferMemo: memo, bankCode, qrUrl: vietQrUrl(bankCode, item.accountNumber, item.accountName, item.amount, memo) };
     });
     res.json({ success: true, data: withQr });
   } catch (err) {
@@ -2731,18 +2499,6 @@ router.patch("/withdrawals/:id/complete", async (req: Request, res: Response, ne
       const result = await completeWithdrawal(tx, id, req.user!.userId, "Admin đã chuyển khoản");
       if (result) {
         await createAdminActionLog(tx, { adminId: req.user!.userId, actionType: "WITHDRAWAL_COMPLETE", targetType: "WITHDRAWAL", targetId: id, note: `${result.amount}đ` });
-        await appendAdminSellerMessage(tx, {
-          sellerUserId: result.userId,
-          senderId: req.user!.userId,
-          senderRole: "ADMIN",
-          body: [
-            `[WITHDRAW_REQ:${id}]`,
-            `[Đã chuyển lại tiền rút ví]`,
-            `Số tiền: ${result.amount.toLocaleString("vi-VN")} ₫`,
-            `Về tài khoản: ${result.bankName} · ${result.accountNumber} (${result.accountName})`,
-            `Admin đã chuyển khoản thành công cho bạn.`,
-          ].join("\n"),
-        });
       }
       return result;
     });
@@ -2750,11 +2506,8 @@ router.patch("/withdrawals/:id/complete", async (req: Request, res: Response, ne
       res.status(409).json({ success: false, message: "Yêu cầu không còn ở trạng thái chờ" });
       return;
     }
-    const targetUser = await prisma.user.findUnique({ where: { id: done.userId }, select: { role: true } });
-    const walletLink = targetUser?.role === "SELLER" ? "/seller/wallet" : "/wallet";
-    void notify({ userId: done.userId, type: "WITHDRAW_DONE", title: "Rút tiền thành công", body: `${done.amount.toLocaleString("vi-VN")} ₫ đã được chuyển về ${done.bankName} ${done.accountNumber}.`, link: walletLink });
-    const conversationId = await findAdminUserConversationId(done.userId);
-    res.json({ success: true, message: "Đã xác nhận chuyển khoản", data: { ...done, conversationId } });
+    void notify({ userId: done.userId, type: "WITHDRAW_DONE", title: "Rút tiền thành công", body: `${done.amount.toLocaleString("vi-VN")} ₫ đã được chuyển về ${done.bankName} ${done.accountNumber}.`, link: "/seller/wallet" });
+    res.json({ success: true, message: "Đã xác nhận chuyển khoản", data: done });
   } catch (err) {
     next(err);
   }
@@ -2772,17 +2525,6 @@ router.patch("/withdrawals/:id/reject", async (req: Request, res: Response, next
       const result = await rejectWithdrawal(tx, id, req.user!.userId, parsed.data.reason);
       if (result) {
         await createAdminActionLog(tx, { adminId: req.user!.userId, actionType: "WITHDRAWAL_REJECT", targetType: "WITHDRAWAL", targetId: id, note: parsed.data.reason });
-        await appendAdminSellerMessage(tx, {
-          sellerUserId: result.userId,
-          senderId: req.user!.userId,
-          senderRole: "ADMIN",
-          body: [
-            `[WITHDRAW_REQ:${id}]`,
-            `[Từ chối yêu cầu rút tiền]`,
-            `Số tiền: ${result.amount.toLocaleString("vi-VN")} ₫ đã được hoàn lại vào ví của bạn.`,
-            `Lý do: ${parsed.data.reason}`,
-          ].join("\n"),
-        });
       }
       return result;
     });
@@ -2790,11 +2532,8 @@ router.patch("/withdrawals/:id/reject", async (req: Request, res: Response, next
       res.status(409).json({ success: false, message: "Yêu cầu không còn ở trạng thái chờ" });
       return;
     }
-    const targetUser = await prisma.user.findUnique({ where: { id: done.userId }, select: { role: true } });
-    const walletLink = targetUser?.role === "SELLER" ? "/seller/wallet" : "/wallet";
-    void notify({ userId: done.userId, type: "WITHDRAW_REJECTED", title: "Yêu cầu rút tiền bị từ chối", body: `Tiền đã hoàn lại vào ví. Lý do: ${parsed.data.reason}`, link: walletLink });
-    const conversationId = await findAdminUserConversationId(done.userId);
-    res.json({ success: true, message: "Đã từ chối và hoàn tiền vào ví người dùng", data: { ...done, conversationId } });
+    void notify({ userId: done.userId, type: "WITHDRAW_REJECTED", title: "Yêu cầu rút tiền bị từ chối", body: `Tiền đã hoàn lại vào ví. Lý do: ${parsed.data.reason}`, link: "/seller/wallet" });
+    res.json({ success: true, message: "Đã từ chối và hoàn tiền vào ví người bán", data: done });
   } catch (err) {
     next(err);
   }

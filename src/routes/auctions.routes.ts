@@ -1,6 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
-const AUCTION_MIN_MINUTES = Number(process.env.AUCTION_MIN_MINUTES) > 0 ? Number(process.env.AUCTION_MIN_MINUTES) : 30;
 const AUCTION_MAX_HOURS = Number(process.env.AUCTION_MAX_HOURS) > 0 ? Number(process.env.AUCTION_MAX_HOURS) : 3;
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
@@ -23,17 +22,6 @@ const createAuctionSchema = z.object({
 const auctionInclude = {
   product: { include: { seller: { select: publicSellerSelect } } },
   seller: { select: publicSellerSelect },
-  order: {
-    select: {
-      id: true,
-      status: true,
-      paymentStatus: true,
-      totalPrice: true,
-      paidAt: true,
-      shippingAddress: true,
-      createdAt: true,
-    },
-  },
   _count: { select: { bids: true } },
 };
 
@@ -181,14 +169,9 @@ router.post("/", authenticate, async (req: Request, res: Response, next: NextFun
     }
 
     if (!sellerAccess.isAdmin) {
-      const durationMs = new Date(endTime).getTime() - new Date(startTime).getTime();
-      const durationMinutes = durationMs / 60000;
-      const hours = durationMs / 3600000;
-      if (durationMinutes < AUCTION_MIN_MINUTES || hours > AUCTION_MAX_HOURS) {
-        res.status(400).json({
-          success: false,
-          message: `Một phiên đấu giá kéo dài từ ${AUCTION_MIN_MINUTES} phút đến ${AUCTION_MAX_HOURS} giờ.`,
-        });
+      const hours = (new Date(endTime).getTime() - new Date(startTime).getTime()) / 3600000;
+      if (hours < 0.5 || hours > AUCTION_MAX_HOURS) {
+        res.status(400).json({ success: false, message: `Một phiên đấu giá kéo dài từ 30 phút đến ${AUCTION_MAX_HOURS} giờ.` });
         return;
       }
     }

@@ -19,49 +19,25 @@ const updateStatusSchema = z.object({
   status: z.enum(["CONFIRMED", "SHIPPED", "DELIVERED", "COMPLETED", "CANCELLED"]),
 });
 
-const shippingFieldsSchema = z.object({
+const createOrderSchema = z.object({
+  productId: z.string().min(1, "productId là bắt buộc"),
   receiverName: z.string().trim().min(2, "Tên người nhận là bắt buộc"),
   receiverPhone: z.string().trim().min(8, "Số điện thoại người nhận là bắt buộc"),
   shippingAddress: z.string().trim().min(1, "Địa chỉ nhận hàng là bắt buộc"),
   note: z.string().trim().optional(),
 });
 
-const createOrderSchema = shippingFieldsSchema.extend({
-  productId: z.string().min(1, "productId là bắt buộc"),
-});
-
 const orderInclude = {
   buyer: { select: { id: true, name: true, avatar: true, email: true, phone: true } },
-  seller: {
-    select: {
-      id: true,
-      name: true,
-      avatar: true,
-      email: true,
-      phone: true,
-      sellerProfile: { select: { shopName: true } },
-    },
-  },
-  product: {
-    select: {
-      id: true,
-      title: true,
-      images: true,
-      category: true,
-      price: true,
-      brand: true,
-      size: true,
-      status: true,
-      availabilityStatus: true,
-    },
-  },
+  seller: { select: { id: true, name: true, avatar: true, email: true, phone: true } },
+  product: { select: { id: true, title: true, images: true, category: true, price: true, status: true, availabilityStatus: true } },
   auction: { select: { id: true, currentBid: true, endTime: true } },
 };
 
 const productIsBuyable = (product: { status: string; availabilityStatus: string }) =>
   product.status === "ACTIVE" && product.availabilityStatus === "available";
 
-const buildShippingSnapshot = (payload: z.infer<typeof shippingFieldsSchema>) =>
+const buildShippingSnapshot = (payload: z.infer<typeof createOrderSchema>) =>
   [
     `Người nhận: ${payload.receiverName}`,
     `SĐT: ${payload.receiverPhone}`,
@@ -455,70 +431,6 @@ router.post("/:id/confirm-payment", authenticate, async (req: Request, res: Resp
     });
     res.json({ success: true, message: "Đã xác nhận nhận tiền. Bạn có thể giao hàng.", data: updated });
   } catch (err) { next(err); }
-});
-
-// Người thắng đấu giá cập nhật địa chỉ nhận hàng trên đơn vừa tạo để thanh toán / giao hàng như flow giữ hàng.
-router.patch("/:id/shipping", authenticate, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const orderId = String(req.params.id);
-    const parsed = shippingFieldsSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: "Validation error",
-        errors: parsed.error.flatten().fieldErrors,
-      });
-      return;
-    }
-
-    const order = await prisma.order.findUnique({ where: { id: orderId } });
-    if (!order) {
-      res.status(404).json({ success: false, message: "Đơn hàng không tìm thấy" });
-      return;
-    }
-    if (order.buyerId !== req.user!.userId && req.user!.role !== "ADMIN") {
-      res.status(403).json({ success: false, message: "Chỉ người mua của đơn hàng mới được cập nhật địa chỉ nhận hàng" });
-      return;
-    }
-
-    const canSetShipping =
-      order.status === "PENDING" ||
-      (order.status === "CONFIRMED" && !order.shippingAddress?.trim());
-    if (!canSetShipping) {
-      res.status(409).json({ success: false, message: "Đơn hàng không còn ở trạng thái chờ nhập địa chỉ" });
-      return;
-    }
-
-    const updated = await prisma.order.update({
-      where: { id: orderId },
-      data: {
-        shippingAddress: buildShippingSnapshot(parsed.data),
-        ...(parsed.data.note !== undefined ? { note: parsed.data.note || null } : {}),
-      },
-      include: orderInclude,
-    });
-
-    if (updated.paymentStatus === "PAID") {
-      void notify({
-        userId: updated.sellerId,
-        type: "ORDER_SHIPPING_READY",
-        title: "Người thắng đã gửi địa chỉ nhận hàng",
-        body: `${updated.product?.title ?? "Đơn đấu giá"} đã có địa chỉ giao hàng, bạn có thể gửi hàng ngay.`,
-        link: `/seller/orders?orderId=${encodeURIComponent(updated.id)}`,
-      });
-    }
-
-    res.json({
-      success: true,
-      message:
-        updated.paymentStatus === "PAID"
-          ? "Đã lưu địa chỉ nhận hàng. Người bán sẽ sớm gửi hàng cho bạn."
-          : "Đã lưu địa chỉ nhận hàng. Vui lòng quét mã VietQR để thanh toán.",
-      data: updated,
-    });
-  } catch (err) {
-    next(err);
-  }
 });
 
 router.post("/:id/payment-proof", authenticate, uploadPaymentProofImage, async (req: Request, res: Response, next: NextFunction) => {

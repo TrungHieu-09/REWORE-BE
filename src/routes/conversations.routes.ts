@@ -3,8 +3,6 @@ import { z } from "zod";
 import { authenticate } from "../middleware/auth.middleware";
 import { prisma } from "../lib/prisma";
 import { getActiveSellerStaffAccess, getSellerAccessContext } from "../lib/seller-staff";
-import { resolvePrimaryAdminId } from "../lib/seller-subscription";
-import { buildWithdrawalQrUrl } from "../lib/wallet";
 
 const router = Router();
 router.use(authenticate);
@@ -281,48 +279,6 @@ router.post("/", async (req: Request, res: Response, next: NextFunction) => {
   }
 });
 
-router.post("/admin-support", async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const userId = req.user!.userId;
-    const existing = await prisma.conversation.findFirst({
-      where: {
-        sellerId: userId,
-        productId: null,
-        buyer: { role: "ADMIN" },
-      },
-      orderBy: { lastMessageAt: "desc" },
-      select: { id: true },
-    });
-    if (existing) {
-      res.json({ success: true, data: { id: existing.id } });
-      return;
-    }
-
-    const adminId = await prisma.$transaction((tx) => resolvePrimaryAdminId(tx));
-    if (!adminId || adminId === userId) {
-      res.status(400).json({ success: false, message: "Hiện chưa có Admin để tạo hội thoại hỗ trợ" });
-      return;
-    }
-
-    const now = new Date();
-    const created = await prisma.conversation.create({
-      data: {
-        buyerId: adminId,
-        sellerId: userId,
-        productId: null,
-        lastMessageAt: now,
-        buyerReadAt: new Date(0),
-        sellerReadAt: now,
-      },
-      select: { id: true },
-    });
-
-    res.status(201).json({ success: true, data: { id: created.id } });
-  } catch (err) {
-    next(err);
-  }
-});
-
 router.get("/unread-count", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const ctx = await getConversationActorContext(req.user!.userId);
@@ -455,28 +411,6 @@ router.get("/:id/messages", async (req: Request, res: Response, next: NextFuncti
           : ("seller" as const),
     }));
 
-    const isAdminConversation = conv.productId === null && conv.buyer.role === "ADMIN";
-    const walletRequests = isAdminConversation
-      ? await Promise.all([
-          prisma.walletTopupRequest.findMany({
-            where: { userId: conv.sellerId },
-            orderBy: { createdAt: "desc" },
-            take: 25,
-          }),
-          prisma.walletWithdrawal.findMany({
-            where: { userId: conv.sellerId },
-            orderBy: { createdAt: "desc" },
-            take: 25,
-          }),
-        ]).then(([topups, withdrawals]) => ({
-          topups,
-          withdrawals: withdrawals.map((item) => ({
-            ...item,
-            ...buildWithdrawalQrUrl(item.bankName, item.accountNumber, item.accountName, item.amount, item.id),
-          })),
-        }))
-      : null;
-
     res.json({
       success: true,
       data: {
@@ -487,7 +421,6 @@ router.get("/:id/messages", async (req: Request, res: Response, next: NextFuncti
           product: conv.product,
         },
         messages,
-        walletRequests,
       },
     });
   } catch (err) {

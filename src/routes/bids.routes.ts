@@ -172,7 +172,6 @@ router.get("/my-bids", authenticate, async (req: Request, res: Response, next: N
           auction: {
             include: {
               product: { select: { id: true, title: true, images: true, category: true } },
-              order: { select: { id: true, status: true, paymentStatus: true, shippingAddress: true } },
             },
           },
         },

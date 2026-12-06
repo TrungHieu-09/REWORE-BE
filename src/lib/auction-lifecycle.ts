@@ -4,14 +4,7 @@ import { calculateOrderFees } from "./order-fees";
 import { notify } from "./notifications";
 import { paidOrderFields, settleAuctionPayment } from "./wallet";
 
-type WinnerNotification = {
-  buyerId: string;
-  sellerId: string;
-  amount: number;
-  title: string;
-  orderId: string;
-  paid: boolean;
-};
+type Settled = { buyerId: string; sellerId: string; amount: number; title: string };
 
 // Mở sẵn cuộc trò chuyện người bán - người thắng kèm lời chúc mừng (một lần cho mỗi phiên).
 const openWinnerConversation = async (
@@ -27,18 +20,18 @@ const openWinnerConversation = async (
   const msgCount = await tx.message.count({ where: { conversationId: conv.id } });
   if (msgCount > 0) return;
   const body = input.paid
-    ? `🎉 Chúc mừng! Bạn đã thắng phiên đấu giá "${input.title}" với giá ${input.amount.toLocaleString("vi-VN")} ₫. Tiền đã được trừ từ ví, hãy nhập địa chỉ nhận hàng tại trang thanh toán đơn hàng để shop gửi hàng sớm nhé!`
-    : `🎉 Chúc mừng! Bạn đã thắng phiên đấu giá "${input.title}" với giá ${input.amount.toLocaleString("vi-VN")} ₫. Vui lòng nhập địa chỉ nhận hàng và thanh toán đơn hàng để shop giao hàng cho bạn nhé!`;
+    ? `🎉 Chúc mừng! Bạn đã thắng phiên đấu giá "${input.title}" với giá ${input.amount.toLocaleString("vi-VN")} ₫. Tiền đã được trừ từ ví, shop sẽ gửi hàng sớm. Hãy trao đổi địa chỉ giao hàng tại đây nhé!`
+    : `🎉 Chúc mừng! Bạn đã thắng phiên đấu giá "${input.title}" với giá ${input.amount.toLocaleString("vi-VN")} ₫. Hãy trao đổi và xác nhận giao hàng tại đây nhé!`;
   await tx.message.create({ data: { conversationId: conv.id, senderId: input.sellerId, body } });
   await tx.conversation.update({ where: { id: conv.id }, data: { lastMessageAt: new Date() } });
 };
 
 /**
  * Kết thúc phiên đã hết giờ: không ai ra giá thì món về lại cửa hàng; có người thắng thì
- * chuyển tiền ra giá (nếu giữ tiền trong ví) hoặc tạo đơn chờ thanh toán giống flow giữ hàng.
+ * chuyển tiền ra giá (đang giữ trong ví) sang ví người bán, tạo đơn đã thanh toán và mở chat.
  */
 export const finalizeAuction = async (auctionId: string) => {
-  let winnerNotice: WinnerNotification | null = null;
+  let settled: Settled | null = null;
   const result = await prisma.$transaction(async (tx) => {
     const auction = await tx.auction.findUnique({ where: { id: auctionId }, include: { product: true } });
 
@@ -60,8 +53,9 @@ export const finalizeAuction = async (auctionId: string) => {
     const paid = existingOrder
       ? false
       : await settleAuctionPayment(tx, { buyerId: winningBid.bidderId, sellerId: auction.sellerId, auctionId, amount: winningBid.amount, title });
+    if (paid) settled = { buyerId: winningBid.bidderId, sellerId: auction.sellerId, amount: winningBid.amount, title };
 
-    const order = await tx.order.upsert({
+    await tx.order.upsert({
       where: { auctionId },
       update: {},
       create: {
@@ -73,45 +67,17 @@ export const finalizeAuction = async (auctionId: string) => {
         shippingFee: 0,
         ...(paid ? paidOrderFields(winningBid.amount) : { ...calculateOrderFees(winningBid.amount), paymentStatus: "UNPAID" as const, status: "PENDING" as const }),
       },
-      select: { id: true },
     });
-
-    if (!existingOrder) {
-      winnerNotice = {
-        buyerId: winningBid.bidderId,
-        sellerId: auction.sellerId,
-        amount: winningBid.amount,
-        title,
-        orderId: order.id,
-        paid,
-      };
-    }
 
     await openWinnerConversation(tx, { buyerId: winningBid.bidderId, sellerId: auction.sellerId, productId: auction.productId, title, amount: winningBid.amount, paid });
 
     return tx.auction.update({ where: { id: auctionId }, data: { status: "ENDED", winnerId: winningBid.bidderId } });
   });
 
-  if (winnerNotice) {
-    const info = winnerNotice as WinnerNotification;
-    void notify({
-      userId: info.buyerId,
-      type: "AUCTION_WON",
-      title: "Bạn đã thắng đấu giá",
-      body: info.paid
-        ? `"${info.title}" · ${info.amount.toLocaleString("vi-VN")} ₫ đã trừ từ ví. Nhập địa chỉ nhận hàng để shop gửi hàng.`
-        : `"${info.title}" · ${info.amount.toLocaleString("vi-VN")} ₫. Vui lòng nhập địa chỉ và thanh toán đơn hàng.`,
-      link: `/checkout?orderId=${encodeURIComponent(info.orderId)}`,
-    });
-    void notify({
-      userId: info.sellerId,
-      type: "AUCTION_SOLD",
-      title: "Phiên đấu giá đã có người thắng",
-      body: info.paid
-        ? `+${info.amount.toLocaleString("vi-VN")} ₫ vào ví. Chờ người thắng nhập địa chỉ để bạn gửi hàng.`
-        : `"${info.title}" · ${info.amount.toLocaleString("vi-VN")} ₫. Đang chờ người thắng nhập địa chỉ và chuyển khoản.`,
-      link: `/seller/orders?orderId=${encodeURIComponent(info.orderId)}`,
-    });
+  if (settled) {
+    const info = settled as Settled;
+    void notify({ userId: info.buyerId, type: "AUCTION_WON", title: "Bạn đã thắng đấu giá", body: `"${info.title}" · ${info.amount.toLocaleString("vi-VN")} ₫ đã trừ từ ví. Người bán sẽ gửi hàng.`, link: "/profile#orders" });
+    void notify({ userId: info.sellerId, type: "AUCTION_SOLD", title: "Phiên đấu giá đã bán được", body: `+${info.amount.toLocaleString("vi-VN")} ₫ vào ví. Hãy gửi hàng cho người thắng.`, link: "/seller/orders" });
   }
   return result;
 };
