@@ -4,10 +4,22 @@ import { PLATFORM_FEE_PERCENT } from "../lib/platform-fee";
 import { z } from "zod";
 import { prisma } from "../lib/prisma";
 import { bankCodeFromName } from "../lib/banks";
+import { notify } from "../lib/notifications";
 import { createWithdrawal, DEPOSIT_PERCENT, getWalletSummary, MIN_TOPUP, MIN_WITHDRAW, topupMemo } from "../lib/wallet";
 
 const router = Router();
 router.use(authenticate);
+
+// Dữ liệu seed cũ ghi "Not provided" vào tên ngân hàng: coi như chưa khai báo.
+const profileBankName = (name?: string | null) => {
+  const value = name?.trim() ?? "";
+  return value && value !== "Not provided" ? value : "";
+};
+
+const notifyAdmins = async (input: { type: string; title: string; body: string; link?: string }) => {
+  const admins = await prisma.user.findMany({ where: { role: "ADMIN", isBanned: false }, select: { id: true } });
+  await Promise.all(admins.map((admin) => notify({ userId: admin.id, ...input })));
+};
 
 const platformBank = () => ({
   bankCode: process.env.PLATFORM_BANK_CODE?.trim() || "",
@@ -42,8 +54,8 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
         minTopup: MIN_TOPUP,
         minWithdraw: MIN_WITHDRAW,
         withdrawBank: {
-          configured: Boolean((profile?.bankName?.trim() && profile.bankAccountNumber?.trim() && profile.bankAccountName?.trim()) || lastBank),
-          bankName: profile?.bankName?.trim() || lastBank?.bankName || "",
+          configured: Boolean((profileBankName(profile?.bankName) && profile?.bankAccountNumber?.trim() && profile?.bankAccountName?.trim()) || lastBank),
+          bankName: profileBankName(profile?.bankName) || lastBank?.bankName || "",
           accountNumber: profile?.bankAccountNumber?.trim() || lastBank?.accountNumber || "",
           accountName: profile?.bankAccountName?.trim() || lastBank?.accountName || "",
         },
@@ -88,11 +100,15 @@ router.post("/withdrawals", async (req: Request, res: Response, next: NextFuncti
       select: { bankName: true, bankAccountNumber: true, bankAccountName: true },
     });
     const lastWithdrawal = await prisma.walletWithdrawal.findFirst({ where: { userId: req.user!.userId }, orderBy: { createdAt: "desc" } });
-    const bankName = parsed.data.bankName || profile?.bankName?.trim() || lastWithdrawal?.bankName || "";
-    const accountNumber = parsed.data.accountNumber || profile?.bankAccountNumber?.trim() || lastWithdrawal?.accountNumber || "";
-    const accountName = parsed.data.accountName || profile?.bankAccountName?.trim() || lastWithdrawal?.accountName || "";
+    const bankName = (parsed.data.bankName || profileBankName(profile?.bankName) || lastWithdrawal?.bankName || "").trim();
+    const accountNumber = (parsed.data.accountNumber || profile?.bankAccountNumber?.trim() || lastWithdrawal?.accountNumber || "").replace(/\s+/g, "");
+    const accountName = (parsed.data.accountName || profile?.bankAccountName?.trim() || lastWithdrawal?.accountName || "").trim().toUpperCase();
     if (!bankName || !accountNumber || !accountName) {
       res.status(400).json({ success: false, code: "BANK_INFO_REQUIRED", message: "Hãy cập nhật tài khoản ngân hàng nhận tiền trước khi rút." });
+      return;
+    }
+    if (!/^[0-9]{6,25}$/.test(accountNumber)) {
+      res.status(400).json({ success: false, code: "BANK_INFO_REQUIRED", message: "Số tài khoản ngân hàng không hợp lệ (cần 6–25 chữ số)." });
       return;
     }
     const summary = await getWalletSummary(req.user!.userId, 0);
@@ -111,6 +127,12 @@ router.post("/withdrawals", async (req: Request, res: Response, next: NextFuncti
       res.status(402).json({ success: false, code: "WALLET_INSUFFICIENT", message: "Số dư ví không đủ để rút." });
       return;
     }
+    void notifyAdmins({
+      type: "WALLET_WITHDRAWAL_REQUEST",
+      title: "Yêu cầu rút tiền mới",
+      body: `Có yêu cầu rút ${withdrawal.amount.toLocaleString("vi-VN")} ₫ về ${bankName}.`,
+      link: "/admin/payments",
+    });
     res.status(201).json({ success: true, message: "Đã gửi yêu cầu rút tiền. Admin sẽ chuyển khoản cho bạn.", data: withdrawal });
   } catch (err) {
     next(err);
@@ -121,7 +143,7 @@ router.post("/withdrawals", async (req: Request, res: Response, next: NextFuncti
 router.get("/balance", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const summary = await getWalletSummary(req.user!.userId, 1);
-    res.json({ success: true, data: { balance: summary.balance } });
+    res.json({ success: true, data: { balance: summary.balance, locked: summary.locked, available: summary.available } });
   } catch (err) {
     next(err);
   }

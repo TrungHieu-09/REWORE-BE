@@ -22,6 +22,9 @@ const createAuctionSchema = z.object({
 const auctionInclude = {
   product: { include: { seller: { select: publicSellerSelect } } },
   seller: { select: publicSellerSelect },
+  order: {
+    select: { id: true, status: true, paymentStatus: true, totalPrice: true, paidAt: true, shippingAddress: true, createdAt: true },
+  },
   _count: { select: { bids: true } },
 };
 
