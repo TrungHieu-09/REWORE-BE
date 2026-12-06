@@ -39,8 +39,8 @@ export const buildWithdrawalQrUrl = (bankName: string, accountNumber: string, ac
   };
 };
 
-export const findAdminUserConversationId = async (userId: string) => {
-  const conv = await prisma.conversation.findFirst({
+export const findAdminUserConversationId = async (userId: string, client: Tx | typeof prisma = prisma) => {
+  const conv = await client.conversation.findFirst({
     where: {
       sellerId: userId,
       productId: null,

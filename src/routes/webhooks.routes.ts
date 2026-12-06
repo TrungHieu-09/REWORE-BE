@@ -3,8 +3,8 @@ import { Router, Request, Response, NextFunction } from "express";
 import { prisma } from "../lib/prisma";
 import { activateSubscription } from "../lib/subscription";
 import { notify } from "../lib/notifications";
-import { activateSubscriptionRequest, extractSubscriptionTransferCode, normalizeTransferText } from "../lib/seller-subscription";
-import { completeWithdrawal, creditTopup } from "../lib/wallet";
+import { activateSubscriptionRequest, appendAdminSellerMessage, extractSubscriptionTransferCode, normalizeTransferText } from "../lib/seller-subscription";
+import { completeWithdrawal, creditTopup, findAdminUserConversationId } from "../lib/wallet";
 
 const router = Router();
 
@@ -53,8 +53,39 @@ router.post("/sepay", async (req: Request, res: Response, next: NextFunction) =>
         res.json({ success: true, message: "Ignored: payout not found or amount mismatch" });
         return;
       }
-      const done = await prisma.$transaction((tx) => completeWithdrawal(tx, pending[0].id, "sepay", "Tự xác nhận khi tiền ra khỏi tài khoản sàn (SePay)"));
-      if (done) void notify({ userId: done.userId, type: "WITHDRAW_DONE", title: "Rút tiền thành công", body: `${done.amount.toLocaleString("vi-VN")} ₫ đã được chuyển về ${done.bankName}.`, link: "/seller/wallet" });
+      const done = await prisma.$transaction(async (tx) => {
+        const completed = await completeWithdrawal(tx, pending[0].id, "sepay", "Tự xác nhận khi tiền ra khỏi tài khoản sàn (SePay)");
+        if (!completed) return null;
+        const convId = await findAdminUserConversationId(completed.userId, tx);
+        if (convId) {
+          const adminSender = await tx.conversation.findUnique({ where: { id: convId }, select: { buyerId: true } });
+          if (adminSender) {
+            await appendAdminSellerMessage(tx, {
+              sellerUserId: completed.userId,
+              senderId: adminSender.buyerId,
+              senderRole: "ADMIN",
+              body: [
+                `[WITHDRAW_REQ:${completed.id}]`,
+                `[Đã chuyển lại tiền rút ví]`,
+                `Số tiền: ${completed.amount.toLocaleString("vi-VN")} ₫`,
+                `Về tài khoản: ${completed.bankName} · ${completed.accountNumber} (${completed.accountName})`,
+                `Hệ thống đã tự xác nhận giao dịch chuyển khoản qua SePay.`,
+              ].join("\n"),
+            });
+          }
+        }
+        const owner = await tx.user.findUnique({ where: { id: completed.userId }, select: { role: true } });
+        return { ...completed, userRole: owner?.role ?? "BUYER" };
+      });
+      if (done) {
+        void notify({
+          userId: done.userId,
+          type: "WITHDRAW_DONE",
+          title: "Rút tiền thành công",
+          body: `${done.amount.toLocaleString("vi-VN")} ₫ đã được chuyển về ${done.bankName}.`,
+          link: done.userRole === "SELLER" ? "/seller/wallet" : "/wallet",
+        });
+      }
       res.json({ success: true, message: done ? "Withdrawal completed" : "Ignored: already handled" });
       return;
     }
@@ -87,18 +118,57 @@ router.post("/sepay", async (req: Request, res: Response, next: NextFunction) =>
       return;
     }
 
-    // Nạp ví người bán (nội dung RWTOP-xxxxxxxx): cộng đúng số tiền nhận được, mỗi giao dịch SePay chỉ tính một lần.
+    // Nạp ví (nội dung RWTOP-xxxxxxxx): cộng đúng số tiền nhận được qua SePay và tự đóng yêu cầu nạp chờ duyệt trùng khớp để tránh cộng 2 lần.
     const topupMatch = /RWTOP-?([A-Za-z0-9]{8})/i.exec(text);
     if (topupMatch) {
-      const users = await prisma.user.findMany({ where: { id: { endsWith: topupMatch[1].toLowerCase(), mode: "insensitive" } }, select: { id: true } });
+      const users = await prisma.user.findMany({
+        where: { id: { endsWith: topupMatch[1].toLowerCase(), mode: "insensitive" } },
+        select: { id: true, role: true },
+      });
       const amount = Math.round(Number(body.transferAmount ?? 0));
       if (users.length !== 1 || amount <= 0) {
         res.json({ success: true, message: "Ignored: wallet owner not found" });
         return;
       }
+      const user = users[0];
       const externalRef = body.id !== undefined ? `sepay:${body.id}` : body.referenceCode ? `sepay-ref:${body.referenceCode}` : undefined;
       try {
-        await prisma.$transaction((tx) => creditTopup(tx, users[0].id, amount, externalRef, "Nạp ví qua chuyển khoản"));
+        await prisma.$transaction(async (tx) => {
+          const entry = await creditTopup(tx, user.id, amount, externalRef, "Nạp ví qua chuyển khoản");
+          const matchingReq = await tx.walletTopupRequest.findFirst({
+            where: { userId: user.id, status: "PENDING", amount },
+            orderBy: { createdAt: "asc" },
+          });
+          if (matchingReq) {
+            await tx.walletTopupRequest.updateMany({
+              where: { id: matchingReq.id, status: "PENDING" },
+              data: {
+                status: "APPROVED",
+                reviewedBy: "sepay",
+                reviewedAt: new Date(),
+                note: "SePay tự động xác nhận nạp tiền",
+              },
+            });
+            const convId = await findAdminUserConversationId(user.id, tx);
+            if (convId) {
+              const adminSender = await tx.conversation.findUnique({ where: { id: convId }, select: { buyerId: true } });
+              if (adminSender) {
+                await appendAdminSellerMessage(tx, {
+                  sellerUserId: user.id,
+                  senderId: adminSender.buyerId,
+                  senderRole: "ADMIN",
+                  body: [
+                    `[TOPUP_REQ:${matchingReq.id}]`,
+                    `[Đã duyệt nạp tiền vào ví]`,
+                    `Số tiền: +${amount.toLocaleString("vi-VN")} ₫`,
+                    `Nội dung CK: ${matchingReq.transferCode}`,
+                    `Hệ thống SePay đã tự động xác nhận chuyển khoản. Số dư hiện tại: ${entry.balanceAfter.toLocaleString("vi-VN")} ₫.`,
+                  ].join("\n"),
+                });
+              }
+            }
+          }
+        });
       } catch (err) {
         if ((err as { code?: string }).code === "P2002") {
           res.json({ success: true, message: "Ignored: duplicate transaction" });
@@ -106,7 +176,13 @@ router.post("/sepay", async (req: Request, res: Response, next: NextFunction) =>
         }
         throw err;
       }
-      void notify({ userId: users[0].id, type: "WALLET_TOPUP", title: "Nạp ví thành công", body: `+${amount.toLocaleString("vi-VN")} ₫ đã vào ví của bạn.`, link: "/seller/wallet" });
+      void notify({
+        userId: user.id,
+        type: "WALLET_TOPUP",
+        title: "Nạp ví thành công",
+        body: `+${amount.toLocaleString("vi-VN")} ₫ đã vào ví của bạn.`,
+        link: user.role === "SELLER" ? "/seller/wallet" : "/wallet",
+      });
       res.json({ success: true, message: "Wallet credited" });
       return;
     }
